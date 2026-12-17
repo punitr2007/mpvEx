@@ -20,6 +20,8 @@
 #include "svpflow_spv_match.h"
 #include "svpflow_spv_match_coarse.h"
 #include "svpflow_spv_clean.h"
+#include "svpflow_spv_select.h"
+#include "svpflow_spv_synth.h"
 
 #define VK_FUNCS(X) \
     X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceQueueFamilyProperties) \
@@ -84,8 +86,12 @@ struct SvpGpu {
 
     Buf    vecc[2], conf[2];                 /* cleaned vectors (swapped into vec[dir][0]) and confidence, finest grid */
     int    last_prev, last_cur;
+    Buf    params, sel;                      /* per-block parameters (host-filled) and per-2x2 chosen vectors */
+    uint8_t *still;                          /* consecutive pairs a block has been still */
+    int    params_valid;
+    double cut_fraction;                     /* share of textured blocks that match nothing, last pair; <0 = too flat to tell */
 
-    Pipe pipe_copy, pipe_pyr, pipe_match, pipe_coarse, pipe_clean;
+    Pipe pipe_copy, pipe_pyr, pipe_match, pipe_coarse, pipe_clean, pipe_select, pipe_synth;
     VkDescriptorPool dpool;
     VkCommandPool    cpool;
     VkCommandBuffer  cmd;
@@ -242,14 +248,16 @@ void svp_gpu_destroy(SvpGpu *g)
         if (g->fence)  g->DestroyFence(g->dev, g->fence, NULL);
         if (g->cpool)  g->DestroyCommandPool(g->dev, g->cpool, NULL);
         if (g->dpool)  g->DestroyDescriptorPool(g->dev, g->dpool, NULL);
-        free_pipe(g, &g->pipe_copy); free_pipe(g, &g->pipe_pyr); free_pipe(g, &g->pipe_match); free_pipe(g, &g->pipe_coarse); free_pipe(g, &g->pipe_clean);
+        free_pipe(g, &g->pipe_copy); free_pipe(g, &g->pipe_pyr); free_pipe(g, &g->pipe_match); free_pipe(g, &g->pipe_coarse); free_pipe(g, &g->pipe_clean); free_pipe(g, &g->pipe_select); free_pipe(g, &g->pipe_synth);
         for (int i = 0; i < SVP_GPU_SLOTS; i++) { free_buffer(g, &g->slots[i]); free_buffer(g, &g->pyr[i]); }
         for (int d = 0; d < 2; d++) {
             for (int l = 0; l < SVP_MAX_LEVELS; l++) free_buffer(g, &g->vec[d][l]);
             free_buffer(g, &g->vecc[d]); free_buffer(g, &g->conf[d]);
         }
+        free_buffer(g, &g->params); free_buffer(g, &g->sel);
         g->DestroyDevice(g->dev, NULL);
     }
+    free(g->still);
     if (g->instance && g->DestroyInstance)
         g->DestroyInstance(g->instance, NULL);
     /* The Vulkan loader is deliberately never dlclose()d: unloading a GPU driver while the process
@@ -284,6 +292,8 @@ static int build_pipelines(SvpGpu *g)
     if (make_pipe(g, &g->pipe_match, svp_spv_match,   sizeof(svp_spv_match),   4, 60) < 0) return -1;
     if (make_pipe(g, &g->pipe_coarse, svp_spv_match_coarse, sizeof(svp_spv_match_coarse), 4, 60) < 0) return -1;
     if (make_pipe(g, &g->pipe_clean, svp_spv_clean, sizeof(svp_spv_clean), 5, 36) < 0) return -1;
+    if (make_pipe(g, &g->pipe_select, svp_spv_select, sizeof(svp_spv_select), 4, 52) < 0) return -1;
+    if (make_pipe(g, &g->pipe_synth, svp_spv_synth, sizeof(svp_spv_synth), 4, 44) < 0) return -1;
 
     VkDescriptorPoolSize ps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = MAX_SETS * 5 };
     VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = MAX_SETS, .poolSizeCount = 1, .pPoolSizes = &ps };
@@ -384,6 +394,11 @@ SvpGpu *svp_gpu_create(int device_index, int width, int height, SvpPixFmt fmt)
     for (int d = 0; d < 2; d++) {
         size_t n = (size_t)svp_grid_dim(g->width, 0) * svp_grid_dim(g->height, 0);
         if (make_buffer(g, &g->vecc[d], n * 8) < 0 || make_buffer(g, &g->conf[d], n * 8) < 0) { ERR("cannot allocate confidence buffers"); goto fail; }
+    }
+    {
+        size_t nb = (size_t)svp_grid_dim(g->width, 0) * svp_grid_dim(g->height, 0), ng = (size_t)((g->width + 1) / 2) * ((g->height + 1) / 2);
+        g->still = calloc(nb, 1);
+        if (!g->still || make_buffer(g, &g->params, nb * 32) < 0 || make_buffer(g, &g->sel, ng * 16) < 0) { ERR("cannot allocate synthesis buffers"); goto fail; }
     }
     if (build_pipelines(g) < 0) { ERR("cannot build the compute pipelines"); goto fail; }
     if (g->ts_valid_bits && props.limits.timestampPeriod > 0) {      /* optional: timing is a diagnostic only */
@@ -633,6 +648,48 @@ int svp_gpu_read_vectors(SvpGpu *g, int dir, int16_t *vx, int16_t *vy, int *bloc
 
 typedef struct { int w, h, bw, bh, srcOff, srcPitch, refOff, refPitch, mode; } CleanPush;
 
+/* Host pass over the (cached, small) cleaned fields: pack what synthesis needs, update the still-block counters
+ * and measure how much of the frame matches nothing (scene cut statistics). */
+static int pack_params(SvpGpu *g)
+{
+    int bw = svp_grid_dim(g->width, 0), bh = svp_grid_dim(g->height, 0), nb = bw * bh;
+    sync_range(g, &g->vec[0][0], 1); sync_range(g, &g->vec[1][0], 1);
+    sync_range(g, &g->conf[0], 1); sync_range(g, &g->conf[1], 1);
+    const int32_t *vf = (const int32_t *)g->vec[0][0].map, *vb = (const int32_t *)g->vec[1][0].map;
+    const int32_t *cf = (const int32_t *)g->conf[0].map, *cb = (const int32_t *)g->conf[1].map;
+    int32_t *out = (int32_t *)g->params.map;
+    int textured = 0, bad = 0;
+    for (int i = 0; i < nb; i++) {
+        int mad4 = (cf[2 * i + 1] >> 8) & 0xFF, en4 = cf[2 * i + 1] & 0xFF;      /* both x4 */
+        int is_still = abs(vf[2 * i]) <= 1 && abs(vf[2 * i + 1]) <= 1 && mad4 < 8;
+        g->still[i] = is_still ? (uint8_t)(g->still[i] < 255 ? g->still[i] + 1 : 255) : 0;
+        if (en4 >= 24) {                                                         /* energy >= 6 */
+            textured++;
+            if (mad4 > (en4 * 6) / 10 + 16) bad++;                               /* mad > 0.6 * energy + 4 (x4 units) */
+        }
+        out[8 * i + 0] = vf[2 * i]; out[8 * i + 1] = vf[2 * i + 1];
+        out[8 * i + 2] = vb[2 * i]; out[8 * i + 3] = vb[2 * i + 1];
+        out[8 * i + 4] = cf[2 * i]; out[8 * i + 5] = cb[2 * i];
+        out[8 * i + 6] = g->still[i] >= 3; out[8 * i + 7] = 0;
+    }
+    sync_range(g, &g->params, 0);
+    g->cut_fraction = textured * 20 >= nb ? (double)bad / textured : -1.0;      /* need 5% textured blocks to judge */
+    g->params_valid = 1;
+    return 0;
+}
+
+int svp_gpu_scene_cut(const SvpGpu *g, double threshold)
+{
+    return g && g->params_valid && g->cut_fraction >= 0 && g->cut_fraction > threshold;
+}
+
+void svp_gpu_reset_state(SvpGpu *g)
+{
+    if (!g) return;
+    memset(g->still, 0, (size_t)svp_grid_dim(g->width, 0) * svp_grid_dim(g->height, 0));
+    g->params_valid = 0;
+}
+
 int svp_gpu_clean(SvpGpu *g)
 {
     if (!g || g->lost || g->pyr_levels[g->last_prev] == 0 || g->pyr_levels[g->last_cur] == 0)
@@ -658,7 +715,7 @@ int svp_gpu_clean(SvpGpu *g)
     for (int dir = 0; dir < 2; dir++) {                 /* the cleaned field becomes the field */
         Buf t = g->vec[dir][0]; g->vec[dir][0] = g->vecc[dir]; g->vecc[dir] = t;
     }
-    return 0;
+    return pack_params(g);
 }
 
 int svp_gpu_read_confidence(SvpGpu *g, int dir, float *conf, int *blocks_w, int *blocks_h)
@@ -673,4 +730,39 @@ int svp_gpu_read_confidence(SvpGpu *g, int dir, float *conf, int *blocks_w, int 
     if (blocks_w) *blocks_w = bw;
     if (blocks_h) *blocks_h = bh;
     return 0;
+}
+
+/* ---- synthesis ---- */
+
+typedef struct { int w, h, gw, gh, bw, bh; float t; int maskStatic; float occ; int poff, ppitch, bps, shift; } SelPush;
+typedef struct { int plane, chan, bps, pw, ph, poff, ppitch, gw, gh, maxv; float t; } SynthPush;
+
+int svp_gpu_synthesize(SvpGpu *g, int prev_slot, int cur_slot, int out_slot, double t, int mask_static)
+{
+    if (check_slot(g, prev_slot) < 0 || check_slot(g, cur_slot) < 0 || check_slot(g, out_slot) < 0 ||
+        !g->params_valid || prev_slot != g->last_prev || cur_slot != g->last_cur ||
+        out_slot == prev_slot || out_slot == cur_slot || !(t > 0.0 && t < 1.0))
+        return -1;
+    int gw = (g->width + 1) / 2, gh = (g->height + 1) / 2;
+    Rec rc;
+    if (rec_begin(g, &rc) < 0) return -1;
+    rec_stamp(&rc, "start");
+    SelPush sp = { .w = g->width, .h = g->height, .gw = gw, .gh = gh, .bw = svp_grid_dim(g->width, 0), .bh = svp_grid_dim(g->height, 0),
+                   .t = (float)t, .maskStatic = mask_static != 0, .occ = 24.0f, .poff = (int)g->plane_off[0], .ppitch = (int)g->plane_pitch[0],
+                   .bps = g->bps, .shift = g->shift };
+    VkBuffer sb[4] = { g->slots[prev_slot].buf, g->slots[cur_slot].buf, g->params.buf, g->sel.buf };
+    if (rec_dispatch(&rc, &g->pipe_select, sb, 4, &sp, sizeof(sp), ((uint32_t)gw + 7) / 8, ((uint32_t)gh + 7) / 8) < 0) return -1;
+    rec_barrier(&rc);
+    rec_stamp(&rc, "select");
+    int semi = g->fmt == SVP_PIX_NV12 || g->fmt == SVP_PIX_P010;
+    int maxv = g->bps == 1 ? 255 : g->shift == 8 ? 65535 : 1023;
+    for (int p = 0; p < g->nplanes; p++) {
+        int chan = (p == 1 && semi) ? 2 : 1;
+        SynthPush yp = { .plane = p, .chan = chan, .bps = g->bps, .pw = p == 0 ? g->width : (g->width + 1) / 2, .ph = g->plane_rows[p],
+                         .poff = (int)g->plane_off[p], .ppitch = (int)g->plane_pitch[p], .gw = gw, .gh = gh, .maxv = maxv, .t = (float)t };
+        VkBuffer yb[4] = { g->slots[prev_slot].buf, g->slots[cur_slot].buf, g->slots[out_slot].buf, g->sel.buf };
+        if (rec_dispatch(&rc, &g->pipe_synth, yb, 4, &yp, sizeof(yp), ((uint32_t)yp.ppitch / 4 + 7) / 8, ((uint32_t)yp.ph + 7) / 8) < 0) return -1;
+    }
+    rec_stamp(&rc, "warp");
+    return rec_submit(&rc);
 }

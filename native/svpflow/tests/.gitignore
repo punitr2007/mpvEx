@@ -7,3 +7,4 @@ bench_transfer
 test_match
 bench_analyse
 test_clean
+test_synth

@@ -3,10 +3,11 @@
  *
  * Emits frames at a fixed output rate. Timing comes from the pure-C state
  * machine in svpflow_timing.c; svp_synthesize() decides what each output tick
- * shows. Until the GPU engine lands it shows the nearer source frame.
+ * shows: a source frame, or a frame synthesized by the Vulkan engine (svpflow_gpu.c).
  *
  * Pass-through (frames unchanged) when the input rate is unknown or already at
- * or above the requested rate.
+ * or above the requested rate, or when the GPU engine cannot start. If the GPU
+ * fails while playing, interpolated ticks show the nearer source frame instead.
  *
  * This file is original work. It is licensed LGPL-2.1-or-later like FFmpeg.
  */
@@ -20,7 +21,9 @@
 #include "filters.h"
 #include "video.h"
 
+#include "libavutil/pixdesc.h"
 #include "svpflow_timing.h"
+#include "svpflow_gpu.h"
 
 #define MAX_TICKS 512      /* per source interval; longer gaps are capped by the timing core */
 #define STATS_PERIOD_US (5 * 1000000)
@@ -31,10 +34,14 @@ typedef struct SvpFlowContext {
     int        quality;        /* option: 0 low, 1 medium, 2 high */
     double     scene_threshold;/* option */
     int        mask_static;    /* option */
-    int        gpu;            /* option: Vulkan device index */
+    int        gpu_index;      /* option: Vulkan device index */
 
     SvpTiming  timing;
     int        passthrough;
+    SvpGpu    *gpu;
+    int        gpu_failed;     /* engine lost mid-stream: interpolated ticks show the nearer frame */
+    int        cur_slot;       /* GPU slot holding the most recent source frame; the other holds prev */
+    int        cut;            /* the current interval is a scene cut */
     AVRational src_rate;       /* input frame rate, may be 0/0 */
     AVFrame   *prev;
     double     prev_time;
@@ -52,9 +59,9 @@ static const AVOption svpflow_options[] = {
         { "low",    NULL, 0, AV_OPT_TYPE_CONST, { .i64 = 0 }, 0, 0, FLAGS, .unit = "quality" },
         { "medium", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = 1 }, 0, 0, FLAGS, .unit = "quality" },
         { "high",   NULL, 0, AV_OPT_TYPE_CONST, { .i64 = 2 }, 0, 0, FLAGS, .unit = "quality" },
-    { "scene_threshold", "scene cut sensitivity", OFFSET(scene_threshold), AV_OPT_TYPE_DOUBLE, { .dbl = 0.35 }, 0, 1, FLAGS },
+    { "scene_threshold", "scene cut sensitivity", OFFSET(scene_threshold), AV_OPT_TYPE_DOUBLE, { .dbl = 0.55 }, 0, 1, FLAGS },
     { "mask_static", "copy static overlays from the nearest frame", OFFSET(mask_static), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
-    { "gpu", "Vulkan device index", OFFSET(gpu), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 16, FLAGS },
+    { "gpu", "Vulkan device index", OFFSET(gpu_index), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 16, FLAGS },
     { NULL }
 };
 AVFILTER_DEFINE_CLASS(svpflow);
@@ -75,30 +82,68 @@ static int config_output(AVFilterLink *outlink)
         outlink->time_base = inlink->time_base;
         return 0;
     }
+    SvpPixFmt gf;
+    switch (outlink->format) {
+    case AV_PIX_FMT_NV12:        gf = SVP_PIX_NV12;       break;
+    case AV_PIX_FMT_P010LE:      gf = SVP_PIX_P010;       break;
+    case AV_PIX_FMT_YUV420P:     gf = SVP_PIX_YUV420P;    break;
+    case AV_PIX_FMT_YUV420P10LE: gf = SVP_PIX_YUV420P10;  break;
+    default:                     gf = SVP_PIX_NV12;       break;
+    }
+    s->gpu = svp_gpu_create(s->gpu_index, inlink->w, inlink->h, gf);
+    if (!s->gpu) {
+        av_log(ctx, AV_LOG_WARNING, "svpflow: GPU engine unavailable (%s), passing frames through\n", svp_gpu_last_error());
+        s->passthrough     = 1;
+        ol->frame_rate     = il->frame_rate;
+        outlink->time_base = inlink->time_base;
+        return 0;
+    }
     ol->frame_rate     = s->fps;
     outlink->time_base = av_inv_q(s->fps);
     svp_timing_init(&s->timing, s->fps.num, s->fps.den);
     return 0;
 }
 
-/* What an output tick shows. Replaced by the GPU engine; for now the nearer source frame. */
-static AVFrame *svp_synthesize(SvpFlowContext *s, const AVFrame *prev, const AVFrame *cur,
-                               double t, SvpTickKind kind)
+static AVFrame *new_like(const AVFrame *ref)
+{
+    AVFrame *o = av_frame_alloc();
+    if (!o)
+        return NULL;
+    o->format = ref->format; o->width = ref->width; o->height = ref->height;
+    if (av_frame_get_buffer(o, 0) < 0 || av_frame_copy_props(o, ref) < 0)
+        av_frame_free(&o);
+    return o;
+}
+
+/* What an output tick shows: a source frame, or a frame synthesized on the GPU. */
+static AVFrame *svp_synthesize(SvpFlowContext *s, const AVFrame *prev, const AVFrame *cur, const SvpTick *tk)
 {
     const AVFrame *src;
-    if (kind == SVP_TICK_COPY_CUR || !prev)
+    if (tk->kind == SVP_TICK_COPY_CUR || !prev) {
         src = cur;
-    else if (kind == SVP_TICK_COPY_PREV)
+    } else if (tk->kind == SVP_TICK_COPY_PREV) {
         src = prev;
-    else
-        src = t < 0.5 ? prev : cur;
+    } else {
+        src = tk->t < 0.5 ? prev : cur;                       /* nearest frame: scene cuts, GPU trouble */
+        if (s->gpu && !s->gpu_failed && !s->cut) {
+            AVFrame *o = new_like(cur);
+            if (o) {
+                if (svp_gpu_synthesize(s->gpu, s->cur_slot ^ 1, s->cur_slot, 2, tk->t, s->mask_static) == 0 &&
+                    svp_gpu_download(s->gpu, 2, o->data, o->linesize) == 0)
+                    return o;
+                av_frame_free(&o);
+            }
+            if (svp_gpu_lost(s->gpu))
+                s->gpu_failed = 1;
+        }
+    }
     return av_frame_clone(src);
 }
 
 static int emit(AVFilterContext *ctx, const AVFrame *prev, const AVFrame *cur, const SvpTick *tk)
 {
     SvpFlowContext *s = ctx->priv;
-    AVFrame *out = svp_synthesize(s, prev, cur, tk->t, tk->kind);
+    AVFrame *out = svp_synthesize(s, prev, cur, tk);
     if (!out)
         return AVERROR(ENOMEM);
     out->pts      = tk->out_pts;
@@ -126,18 +171,44 @@ static int process(AVFilterContext *ctx, AVFrame *cur)
     AVFilterLink *inlink = ctx->inputs[0];
     SvpTick ticks[MAX_TICKS];
     double now;
-    int n, ret = 0;
+    int n, ret = 0, interp = 0;
+    int64_t t0 = av_gettime_relative();
 
     if (cur->pts != AV_NOPTS_VALUE)
         now = cur->pts * av_q2d(inlink->time_base);
     else
         now = s->prev ? s->prev_time + av_q2d(av_inv_q(s->src_rate)) : 0.0;
 
+    int ns = s->cur_slot ^ 1;                                 /* the new frame goes into the slot that does not hold prev */
+    if (s->gpu && !s->gpu_failed && svp_gpu_upload(s->gpu, ns, (const uint8_t *const *)cur->data, cur->linesize) < 0) {
+        s->gpu_failed = svp_gpu_lost(s->gpu);
+        av_log(ctx, AV_LOG_WARNING, "svpflow: GPU upload failed, interpolating by nearest frame\n");
+    }
+    s->cur_slot = ns;
+
     n = svp_timing_push(&s->timing, now, ticks, MAX_TICKS);
+    for (int i = 0; i < n; i++)
+        interp |= ticks[i].kind == SVP_TICK_INTERP;
+    if (n && ticks[0].kind == SVP_TICK_COPY_CUR && s->gpu)
+        svp_gpu_reset_state(s->gpu);                            /* a restart of the timeline forgets the motion history */
+
+    s->cut = 0;
+    if (interp && s->prev) {
+        if (!s->gpu || s->gpu_failed ||
+            svp_gpu_analyse(s->gpu, ns ^ 1, ns, s->quality) < 0 || svp_gpu_clean(s->gpu) < 0) {
+            if (s->gpu && svp_gpu_lost(s->gpu))
+                s->gpu_failed = 1;
+            s->cut = 1;                                         /* no usable motion data: show the nearest frame */
+        } else {
+            s->cut = svp_gpu_scene_cut(s->gpu, s->scene_threshold);
+        }
+    }
     for (int i = 0; i < n && ret >= 0; i++)
         ret = emit(ctx, s->prev, cur, &ticks[i]);
 
     av_frame_free(&s->prev);
+    if (s->frames_seen && now > s->prev_time && av_gettime_relative() - t0 > (int64_t)((now - s->prev_time) * 1e6))
+        s->late++;                                              /* more work than the source frame interval */
     s->prev      = cur;
     s->prev_time = now;
     s->frames_seen++;
@@ -202,6 +273,8 @@ static av_cold void uninit(AVFilterContext *ctx)
 {
     SvpFlowContext *s = ctx->priv;
     av_frame_free(&s->prev);
+    svp_gpu_destroy(s->gpu);
+    s->gpu = NULL;
 }
 
 static const AVFilterPad svpflow_outputs[] = {
@@ -221,4 +294,5 @@ const FFFilter ff_vf_svpflow = {
     .activate      = activate,
     FILTER_INPUTS(ff_video_default_filterpad),
     FILTER_OUTPUTS(svpflow_outputs),
+    FILTER_PIXFMTS(AV_PIX_FMT_NV12, AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10LE),
 };

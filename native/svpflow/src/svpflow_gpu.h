@@ -49,6 +49,18 @@ int svp_gpu_clean(SvpGpu *g);
 /* dir 0 = forward, 1 = backward; finest grid like svp_gpu_read_vectors. */
 int svp_gpu_read_confidence(SvpGpu *g, int dir, float *conf, int *blocks_w, int *blocks_h);
 
+/* Synthesizes the frame at time t in (0,1) between prev and cur into out_slot, using the cleaned fields of the last
+ * svp_gpu_analyse()+svp_gpu_clean() on (prev_slot, cur_slot). mask_static copies blocks that have been still for three
+ * consecutive pairs from the nearest source frame. */
+int svp_gpu_synthesize(SvpGpu *g, int prev_slot, int cur_slot, int out_slot, double t, int mask_static);
+
+/* After svp_gpu_clean(): true when most textured blocks of the last pair match no better than unrelated content
+ * (a scene cut). `threshold` is the fraction of such blocks (0.55 is a good default); 0 when the frame is too flat to tell. */
+int svp_gpu_scene_cut(const SvpGpu *g, double threshold);
+
+/* Forget temporal state (static-block counters); call on a discontinuity. */
+void svp_gpu_reset_state(SvpGpu *g);
+
 /* GPU time of each stage of the last svp_gpu_analyse(), in milliseconds. Returns the number of stages written
  * (0 when the device has no usable timestamps). `names` points to static strings. */
 int svp_gpu_timings(const SvpGpu *g, const char **names, float *ms, int max);

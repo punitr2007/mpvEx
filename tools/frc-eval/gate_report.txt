@@ -1,0 +1,18 @@
+clip         fps |           svpflow            |           nearest            |            blend             | verdict
+translate     24 |  39.1dB 0.994 tc0.002    |  23.6dB 0.413 tc0.067    |  24.4dB 0.403 tc0.051    | PASS
+translate     30 |  39.8dB 0.996 tc0.001    |  22.1dB 0.282 tc0.063    |  24.4dB 0.369 tc0.048    | PASS
+rotate        24 |  40.3dB 0.986 tc0.006    |  33.9dB 0.919 tc0.019    |  35.7dB 0.942 tc0.011    | PASS
+rotate        30 |  40.3dB 0.985 tc0.006    |  31.8dB 0.882 tc0.017    |  35.3dB 0.939 tc0.010    | PASS
+zoom          24 |  40.3dB 0.987 tc0.006    |  37.9dB 0.975 tc0.011    |  39.8dB 0.986 tc0.006    | PASS
+zoom          30 |  39.9dB 0.986 tc0.007    |  36.0dB 0.963 tc0.011    |  40.2dB 0.988 tc0.007    | PASS
+occlude       24 |  28.3dB 0.980 tc0.005    |  23.8dB 0.609 tc0.049    |  25.2dB 0.658 tc0.033    | PASS
+occlude       30 |  26.6dB 0.974 tc0.005    |  23.5dB 0.565 tc0.046    |  26.0dB 0.682 tc0.034    | PASS
+anime_flat    24 |  22.4dB 0.929 tc0.025    |  18.4dB 0.880 tc0.029    |  19.4dB 0.832 tc0.027    | PASS
+anime_flat    30 |  21.3dB 0.926 tc0.024    |  18.0dB 0.869 tc0.027    |  19.4dB 0.828 tc0.028    | PASS
+cut           24 |  38.7dB 0.980 tc0.003    |  23.5dB 0.409 tc0.068    |  24.3dB 0.398 tc0.051    | PASS
+cut           30 |  39.4dB 0.982 tc0.001    |  22.0dB 0.274 tc0.063    |  24.2dB 0.361 tc0.049    | PASS
+static_logo   24 |  37.4dB 0.991 tc0.004    |  23.6dB 0.425 tc0.067    |  24.4dB 0.416 tc0.051    | PASS
+static_logo   30 |  37.8dB 0.994 tc0.002    |  22.2dB 0.297 tc0.063    |  24.4dB 0.382 tc0.048    | PASS
+fade          24 |  41.8dB 0.990 tc0.004    |  29.1dB 0.647 tc0.036    |  30.4dB 0.679 tc0.024    | PASS
+fade          30 |  43.5dB 0.994 tc0.003    |  28.0dB 0.591 tc0.033    |  31.0dB 0.708 tc0.023    | PASS
+GATE: PASS

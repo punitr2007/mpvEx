@@ -55,17 +55,18 @@ void main()
 
     ivec2 v = vecIn.v[id];
     int x0 = bx * 8, y0 = by * 8;
-    int p[64], sum = 0, sad = 0;
+    int p[64], r[64], sum = 0, sumR = 0, sad = 0;
     for (int j = 0; j < 8; j++)
         for (int i = 0; i < 8; i++) {
             int x = min(x0 + i, pc.w - 1), y = min(y0 + j, pc.h - 1);
             p[j * 8 + i] = int(rdA(pc.srcOff + y * pc.srcPitch + x));
-            sum += p[j * 8 + i];
-            sad += abs(p[j * 8 + i] - refsample(x, y, v));
+            r[j * 8 + i] = refsample(x, y, v);
+            sum += p[j * 8 + i]; sumR += r[j * 8 + i];
+            sad += abs(p[j * 8 + i] - r[j * 8 + i]);
         }
-    int mean = sum / 64, dev = 0;
-    for (int k = 0; k < 64; k++) dev += abs(p[k] - mean);
-    float energy = float(dev) / 64.0, mad = float(sad) / 64.0;
+    int mean = sum / 64, dev = 0, dc = (sum - sumR) / 64, sadDc = 0;     // dc: the block's average brightness change
+    for (int k = 0; k < 64; k++) { dev += abs(p[k] - mean); sadDc += abs(p[k] - r[k] - dc); }
+    float energy = float(dev) / 64.0, mad = float(sad) / 64.0, madDc = float(sadDc) / 64.0;
     float tex = clamp(energy / 6.0, 0.0, 1.0);
     float q = clamp(1.0 - mad / max(1.5 * energy, 3.0), 0.0, 1.0);
     vec2 t = vec2(float(x0 + 4), float(y0 + 4)) + vec2(v) * 0.25;
@@ -73,5 +74,7 @@ void main()
     ivec2 vb = oppVec.v[tb.y * pc.bw + tb.x];
     float err = float(abs(v.x + vb.x) + abs(v.y + vb.y)) * 0.25;
     float c = clamp(1.0 - err / 2.0, 0.0, 1.0);
-    outV.v[id] = ivec2(floatBitsToInt(tex * q * c), 0);
+    // .y packs the match statistics for the host (scene cut, still blocks): brightness-compensated mean abs
+    // difference and texture energy, both x4 in 8 bits
+    outV.v[id] = ivec2(floatBitsToInt(tex * q * c), (min(int(madDc * 4.0), 255) << 8) | min(int(energy * 4.0), 255));
 }

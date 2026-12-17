@@ -27,9 +27,28 @@ def _via_ffmpeg(ffmpeg, vf, inputs, src_fps):
     with tempfile.TemporaryDirectory() as d:
         raw_in, raw_out = os.path.join(d, "in.raw"), os.path.join(d, "out.raw")
         inputs.tofile(raw_in)
+        env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0", VK_LOADER_LAYERS_DISABLE="~implicit~")
         subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
                         "-framerate", str(src_fps), "-i", raw_in, "-vf", vf, "-fps_mode", "passthrough",
-                        "-pix_fmt", "rgb24", "-f", "rawvideo", raw_out], check=True)
+                        "-pix_fmt", "rgb24", "-f", "rawvideo", raw_out], check=True, env=env)
+        return np.fromfile(raw_out, np.uint8).reshape(-1, h, w, 3)
+
+
+def _luma(frames):
+    """BT.601 luma as (T,H,W,1) uint8. Luma is linear in RGB, so blending commutes with it: engines that work in YUV
+    (svpflow) and in RGB (the baselines) are scored on equal terms, without clipping artefacts of saturated colours."""
+    y = frames.astype(np.float64) @ np.array([0.299, 0.587, 0.114])
+    return np.clip(np.rint(y), 0, 255).astype(np.uint8)[..., None]
+
+
+def _roundtrip_nv12(frames):
+    """RGB -> NV12 -> RGB once, so that ground truth and every engine share the same chroma resolution."""
+    h, w = frames.shape[1:3]
+    with tempfile.TemporaryDirectory() as d:
+        raw_in, raw_out = os.path.join(d, "in.raw"), os.path.join(d, "out.raw")
+        frames.tofile(raw_in)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-framerate", "120",
+                        "-i", raw_in, "-vf", "format=nv12", "-pix_fmt", "rgb24", "-f", "rawvideo", raw_out], check=True)
         return np.fromfile(raw_out, np.uint8).reshape(-1, h, w, 3)
 
 
@@ -48,7 +67,7 @@ def _reconstruct(engine, inputs, step, n_out, src_fps, ffmpeg):
         return np.stack(out)
     if engine == "minterpolate":
         return _via_ffmpeg(ffmpeg or "ffmpeg", MINTERPOLATE, inputs, src_fps)
-    return _via_ffmpeg(ffmpeg or HOST_FFMPEG, "svpflow=fps=60", inputs, src_fps)
+    return _via_ffmpeg(ffmpeg or HOST_FFMPEG, "format=nv12,svpflow=fps=60", inputs, src_fps)
 
 
 def run(kind, engine, source_fps, size=(320, 180), seconds=2.0, ffmpeg=None):
@@ -58,13 +77,17 @@ def run(kind, engine, source_fps, size=(320, 180), seconds=2.0, ffmpeg=None):
         raise ValueError("source_fps must be 24 or 30")
     w, h = size
     master, flow = make_clip(kind, w, h, 120, seconds)
+    master = _roundtrip_nv12(master)          # engines run in NV12 (what the decoder delivers): put the ground truth there too
     step = 120 // source_fps
     inputs = master[::step]
     n_out = ((len(inputs) - 1) * step) // 2          # 60 fps frames strictly inside the input span
     out = _reconstruct(engine, inputs, step, n_out, source_fps, ffmpeg)
+    if engine != "svpflow":
+        out = _roundtrip_nv12(out)        # svpflow converts RGB -> NV12 -> RGB; give the baselines the same conversion loss
     n_eval = min(len(out), n_out)
+    out, gt_full = _luma(out), _luma(master[::2])
     idx = [n for n in range(n_eval) if (2 * n) % step != 0]
-    gt = master[::2]
+    gt = gt_full
     ps = [min(psnr(out[n], gt[n]), 100.0) for n in idx]
     ss = [ssim(out[n], gt[n]) for n in idx]
     flow60 = flow[0:-1:2] + flow[1::2][: len(flow[0:-1:2])]     # two master steps; exact for translation, close for slow rotation/zoom

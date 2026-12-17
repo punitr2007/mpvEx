@@ -104,6 +104,12 @@ void svp_ref_match(const uint8_t *prev, const uint8_t *cur, int w, int h, int qu
                         int c = cost(&sp[l], &rp[l], B, x0, y0, v, pref);
                         if (c < cb) { cb = c; c0 = v; }
                     }
+                    best = c0; bestc = cb;
+                    for (int n = 0; n < 8; n++) {   /* quarter-pixel refinement */
+                        V v = { best.x + NX[n], best.y + NY[n] };
+                        int c = cost(&sp[l], &rp[l], B, x0, y0, v, pref);
+                        if (c < cb) { cb = c; c0 = v; }
+                    }
                     best = c0;
                 }
                 field[by * bw + bx] = best;

@@ -93,6 +93,12 @@ void main()
             int c = cost(x0, y0, v, pref, cb);
             if (c < cb) { cb = c; c0 = v; }
         }
+        best = c0; bestc = cb;
+        for (int n = 0; n < 8; n++) {                  // quarter-pixel refinement
+            ivec2 v = best + NB[n];
+            int c = cost(x0, y0, v, pref, cb);
+            if (c < cb) { cb = c; c0 = v; }
+        }
         best = c0;
     }
     outVec.v[id] = best;

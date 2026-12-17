@@ -1,0 +1,178 @@
+[
+ {
+  "clip": "translate",
+  "engine": "svpflow",
+  "source_fps": 24,
+  "psnr": 39.071893669587425,
+  "ssim": 0.9941663413470105,
+  "tc": 0.0020664618747709483,
+  "tc_gt": 4.2974708066248475e-05,
+  "epe": null,
+  "frames": 93
+ },
+ {
+  "clip": "translate",
+  "engine": "svpflow",
+  "source_fps": 30,
+  "psnr": 39.80013022619248,
+  "ssim": 0.9960685072714565,
+  "tc": 0.0007111554644747981,
+  "tc_gt": 4.295778681482329e-05,
+  "epe": null,
+  "frames": 59
+ },
+ {
+  "clip": "rotate",
+  "engine": "svpflow",
+  "source_fps": 24,
+  "psnr": 40.33590977291256,
+  "ssim": 0.9857290202304227,
+  "tc": 0.0056422575814788125,
+  "tc_gt": 0.007135798381830458,
+  "epe": null,
+  "frames": 93
+ },
+ {
+  "clip": "rotate",
+  "engine": "svpflow",
+  "source_fps": 30,
+  "psnr": 40.33143334882242,
+  "ssim": 0.9854197071513765,
+  "tc": 0.005957166276002737,
+  "tc_gt": 0.007137268837081294,
+  "epe": null,
+  "frames": 59
+ },
+ {
+  "clip": "zoom",
+  "engine": "svpflow",
+  "source_fps": 24,
+  "psnr": 40.27845308266772,
+  "ssim": 0.9874450721115026,
+  "tc": 0.006031317032604463,
+  "tc_gt": 0.007913367967383105,
+  "epe": null,
+  "frames": 93
+ },
+ {
+  "clip": "zoom",
+  "engine": "svpflow",
+  "source_fps": 30,
+  "psnr": 39.903979646303576,
+  "ssim": 0.9863390758126076,
+  "tc": 0.006509016535968034,
+  "tc_gt": 0.007921263470186004,
+  "epe": null,
+  "frames": 59
+ },
+ {
+  "clip": "occlude",
+  "engine": "svpflow",
+  "source_fps": 24,
+  "psnr": 28.31048769977758,
+  "ssim": 0.9801519990208438,
+  "tc": 0.00489911334544429,
+  "tc_gt": 0.0005425760691607485,
+  "epe": null,
+  "frames": 93
+ },
+ {
+  "clip": "occlude",
+  "engine": "svpflow",
+  "source_fps": 30,
+  "psnr": 26.558654847598422,
+  "ssim": 0.9736600384517625,
+  "tc": 0.004801721090784379,
+  "tc_gt": 0.0005428439360808683,
+  "epe": null,
+  "frames": 59
+ },
+ {
+  "clip": "cut",
+  "engine": "svpflow",
+  "source_fps": 24,
+  "psnr": 38.65710113252786,
+  "ssim": 0.9800464661092778,
+  "tc": 0.0031594529063410934,
+  "tc_gt": 4.272092788931444e-05,
+  "epe": null,
+  "frames": 93
+ },
+ {
+  "clip": "cut",
+  "engine": "svpflow",
+  "source_fps": 30,
+  "psnr": 39.44529154770682,
+  "ssim": 0.9821513030430633,
+  "tc": 0.0013554138299344477,
+  "tc_gt": 4.272768553519721e-05,
+  "epe": null,
+  "frames": 59
+ },
+ {
+  "clip": "fade",
+  "engine": "svpflow",
+  "source_fps": 24,
+  "psnr": 41.76884945345952,
+  "ssim": 0.9904902090218204,
+  "tc": 0.003910483704470411,
+  "tc_gt": 0.0030982305978371305,
+  "epe": null,
+  "frames": 93
+ },
+ {
+  "clip": "fade",
+  "engine": "svpflow",
+  "source_fps": 30,
+  "psnr": 43.53781037108631,
+  "ssim": 0.9935734901974839,
+  "tc": 0.003433480283172884,
+  "tc_gt": 0.003098127610841324,
+  "epe": null,
+  "frames": 59
+ },
+ {
+  "clip": "static_logo",
+  "engine": "svpflow",
+  "source_fps": 24,
+  "psnr": 37.379797430977234,
+  "ssim": 0.9909894511282444,
+  "tc": 0.003881827450326474,
+  "tc_gt": 0.0012170595755357156,
+  "epe": null,
+  "frames": 93
+ },
+ {
+  "clip": "static_logo",
+  "engine": "svpflow",
+  "source_fps": 30,
+  "psnr": 37.78097645156525,
+  "ssim": 0.9941061607603043,
+  "tc": 0.0023500793500458843,
+  "tc_gt": 0.0012171325259581472,
+  "epe": null,
+  "frames": 59
+ },
+ {
+  "clip": "anime_flat",
+  "engine": "svpflow",
+  "source_fps": 24,
+  "psnr": 22.356150411693946,
+  "ssim": 0.9285565895353664,
+  "tc": 0.02463220333455089,
+  "tc_gt": 0.019308295839031302,
+  "epe": null,
+  "frames": 93
+ },
+ {
+  "clip": "anime_flat",
+  "engine": "svpflow",
+  "source_fps": 30,
+  "psnr": 21.266493159130953,
+  "ssim": 0.9261975672194057,
+  "tc": 0.023703158735549793,
+  "tc_gt": 0.01933165221371564,
+  "epe": null,
+  "frames": 59
+ }
+]
