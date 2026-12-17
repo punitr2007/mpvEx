@@ -1,0 +1,88 @@
+diff --git a/buildscripts/include/depinfo.sh b/buildscripts/include/depinfo.sh
+index 5f7d25c..458b206 100755
+--- a/buildscripts/include/depinfo.sh
++++ b/buildscripts/include/depinfo.sh
+@@ -4,7 +4,7 @@
+ 
+ v_platform=android-37.0
+ v_sdk=16111833_latest
+-v_ndk=30.0.16248370
++v_ndk=28.2.13676358
+ v_sdk_build_tools=37.0.0
+ v_cmake=4.1.2
+ 
+@@ -19,7 +19,7 @@ v_fontconfig=2.18.4
+ v_mbedtls=3.6.8
+ v_libplacebo=7.387.0
+ v_dav1d=1.5.5
+-v_ffmpeg=9.1
++v_ffmpeg=8.1.4
+ v_curl=8.23.0
+ v_mpv=0.42.0
+ 
+@@ -38,6 +38,7 @@ dep_harfbuzz=()
+ dep_libunibreak=()
+ dep_libass=(freetype fontconfig fribidi harfbuzz libunibreak)
+ dep_lua=()
+-dep_libplacebo=()
++dep_libplacebo=(shaderc)
++dep_shaderc=()
+ dep_mpv=(ffmpeg libass lua libplacebo curl)
+ dep_mpv_android=(mpv)
+diff --git a/buildscripts/scripts/ffmpeg.sh b/buildscripts/scripts/ffmpeg.sh
+index acf4a81..6308d0b 100755
+--- a/buildscripts/scripts/ffmpeg.sh
++++ b/buildscripts/scripts/ffmpeg.sh
+@@ -28,9 +28,10 @@ cpuflags=
+ 	--arch=${ndk_triple%%-*} --cpu=$cpu --pkg-config=pkg-config --nm=llvm-nm \
+ 	--extra-cflags="-I$prefix_dir/include $cpuflags" --extra-ldflags="-L$prefix_dir/lib" \
+ 	--enable-{jni,mediacodec,mbedtls,libdav1d,libxml2} --disable-vulkan \
+-	--disable-static --enable-shared --enable-{gpl,version3} \
++	--disable-static --enable-shared --enable-version3 \
+ 	--disable-{stripping,doc,programs} \
+ 	--disable-{muxers,encoders,devices,filters} \
++	--enable-filter=svpflow,minterpolate,fps,null,format,scale,buffer,buffersink,abuffer,abuffersink,aformat,anull,aresample \
+ 	--disable-v4l2-m2m
+ 
+ make -j$cores
+diff --git a/buildscripts/scripts/libplacebo.sh b/buildscripts/scripts/libplacebo.sh
+index 26e55d4..62ac6da 100755
+--- a/buildscripts/scripts/libplacebo.sh
++++ b/buildscripts/scripts/libplacebo.sh
+@@ -16,7 +16,7 @@ fi
+ 
+ unset CC CXX
+ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
+-	-Dvulkan=disabled -Ddemos=false
++	-Dvulkan=enabled -Dshaderc=enabled -Dglslang=disabled -Ddemos=false
+ 
+ ninja -C $build -j$cores
+ DESTDIR="$prefix_dir" ninja -C $build install
+@@ -24,3 +24,14 @@ DESTDIR="$prefix_dir" ninja -C $build install
+ # add missing library for static linking
+ # this isn't "-lstdc++" due to a meson bug: https://github.com/mesonbuild/meson/issues/11300
+ ${SED:-sed} '/^Libs:/ s|$| -lc++|' "$prefix_dir/lib/pkgconfig/libplacebo.pc" -i
++
++# mpv's meson wants a 'vulkan' pkg-config entry: use libplacebo's vendored headers + the NDK libvulkan
++cp -r "$PWD/3rdparty/Vulkan-Headers/include/vulkan" "$PWD/3rdparty/Vulkan-Headers/include/vk_video" "$prefix_dir/include/"
++vkver=$(grep -m1 "define VK_HEADER_VERSION " "$PWD/3rdparty/Vulkan-Headers/include/vulkan/vulkan_core.h" | awk '{print $3}')
++cat >"$prefix_dir/lib/pkgconfig/vulkan.pc" <<END
++Name: vulkan
++Description: Vulkan (NDK libvulkan + vendored headers)
++Version: 1.4.$vkver
++Libs: -lvulkan
++Cflags: -I/usr/include
++END
+diff --git a/buildscripts/scripts/mpv.sh b/buildscripts/scripts/mpv.sh
+index 5663fd3..cd03dd7 100755
+--- a/buildscripts/scripts/mpv.sh
++++ b/buildscripts/scripts/mpv.sh
+@@ -20,7 +20,7 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
+ 	--default-library shared \
+ 	-Diconv=disabled -D{lua,libcurl}=enabled \
+ 	-Dlibmpv=true -Dcplayer=false \
+-	-Dmanpage-build=disabled
++	-Dgpl=false -Dvulkan=enabled -Dmanpage-build=disabled
+ 
+ ninja -C $build -j$cores
+ DESTDIR="$prefix_dir" ninja -C $build install

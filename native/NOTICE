@@ -1,0 +1,17 @@
+mpvEx native libraries
+
+This distribution includes, as shared libraries, builds of:
+  FFmpeg 8.1.4          LGPL-3.0-or-later (built without --enable-gpl, with --enable-version3)
+  mpv 0.42.0            LGPL-2.1-or-later (built with -Dgpl=false)
+  libplacebo            LGPL-2.1-or-later
+  shaderc               Apache-2.0
+  mbedtls               Apache-2.0
+  dav1d                 BSD-2-Clause
+  libass                ISC
+  FreeType              FreeType License
+  HarfBuzz, FriBidi, fontconfig, libunibreak, libxml2, Lua, curl  (see their upstream licences)
+
+The "svpflow" filter inside libavfilter is original work, LGPL-2.1-or-later.
+
+You may replace the FFmpeg and mpv libraries with your own builds. The source of the filter, the build
+scripts and the patches are in the mpvEx repository under native/. See native/build/README.md.

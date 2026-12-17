@@ -209,7 +209,13 @@ dependencies {
   implementation(libs.truetype.parser)
   implementation(libs.fsaf)
   implementation(libs.mediainfo.lib)
-  implementation(files("libs/mpv-android-lib-v0.0.1.aar"))
+  // Prefer the LGPL libmpv build with the svpflow filter (native/build/repack-aar.sh); fall back to the stock AAR.
+  implementation(
+    files(
+      if (file("libs/mpv-android-lib-svp.aar").exists()) "libs/mpv-android-lib-svp.aar"
+      else "libs/mpv-android-lib-v0.0.1.aar",
+    ),
+  )
 
   // Network protocol libraries
   implementation(libs.smbj)
