@@ -1,10 +1,8 @@
-native/svpflow/tests/test_timing
-native/svpflow/tests/test_gpu_init
-native/svpflow/tests/leak.log
-leak.log
-native/svpflow/tests/bench_transfer
-bench_transfer
+test_timing
+test_gpu_init
 test_match
-bench_analyse
 test_clean
 test_synth
+bench_transfer
+bench_analyse
+leak.log

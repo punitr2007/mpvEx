@@ -209,6 +209,7 @@ dependencies {
   implementation(libs.truetype.parser)
   implementation(libs.fsaf)
   implementation(libs.mediainfo.lib)
+  testImplementation("junit:junit:4.13.2")
   // Prefer the LGPL libmpv build with the svpflow filter (native/build/repack-aar.sh); fall back to the stock AAR.
   implementation(
     files(
