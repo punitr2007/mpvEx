@@ -173,6 +173,14 @@ If you find mpvExtended useful, consider supporting the development:
  </picture>
 </a>
 
+## Smooth motion (svpflow, work in progress)
+
+A GPU motion-compensated frame rate converter for 24/25/30 fps video (for example 23.976 to 59.94 fps), implemented as
+a filter inside libmpv so subtitles and the on-screen display are never warped. It needs Vulkan and plays through
+mpv's `mediacodec-copy` decoder path. Engine, tests, benchmarks, build scripts and the quality gate are on this
+branch; see [docs/svpflow.md](docs/svpflow.md) for how it works, how to build and test it, measured numbers and what
+is still open. The app settings screen that exposes it is on the `wip/motion-integration` branch.
+
 ## Native libraries and licence
 
 mpvEx ships its own build of libmpv and FFmpeg that contains an extra video filter, `svpflow`
