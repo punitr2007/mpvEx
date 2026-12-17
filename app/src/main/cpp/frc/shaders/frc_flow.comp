@@ -1,0 +1,111 @@
+#version 450
+// frc_flow.comp - Clean-Room Diamond Search Motion Estimation for Vulkan FRC
+// Computes coarse 2D motion vector field between previous frame and current frame.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D prevFrame;
+layout(binding = 1) uniform sampler2D currFrame;
+layout(binding = 2, rg16f) writeonly uniform image2D outFlow;
+
+layout(push_constant) uniform PushConstants {
+    int srcWidth;
+    int srcHeight;
+    int gridWidth;
+    int gridHeight;
+    float searchScale; // e.g. 4.0 for 1/4 resolution grid
+};
+
+// Fast luminance approximation from linear/sRGB
+float rgb2luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Sample luminance at normalized coordinates
+float sampleLumaPrev(vec2 uv) {
+    return rgb2luma(texture(prevFrame, uv).rgb);
+}
+
+float sampleLumaCurr(vec2 uv) {
+    return rgb2luma(texture(currFrame, uv).rgb);
+}
+
+// Compute block matching SAD (Sum of Absolute Differences) for 8x8 block
+float computeBlockSAD(vec2 currCenterUV, vec2 candOffsetPixels, vec2 texelSize) {
+    float sad = 0.0;
+    vec2 prevCenterUV = currCenterUV + candOffsetPixels * texelSize;
+
+    // 4x4 sub-sampled grid inside 8x8 block for high GPU throughput
+    for (int dy = -3; dy <= 3; dy += 2) {
+        for (int dx = -3; dx <= 3; dx += 2) {
+            vec2 offsetUV = vec2(float(dx), float(dy)) * texelSize;
+            float c = sampleLumaCurr(currCenterUV + offsetUV);
+            float p = sampleLumaPrev(prevCenterUV + offsetUV);
+            sad += abs(c - p);
+        }
+    }
+    return sad;
+}
+
+void main() {
+    ivec2 gridCoord = ivec2(gl_GlobalInvocationID.xy);
+    if (gridCoord.x >= gridWidth || gridCoord.y >= gridHeight) return;
+
+    vec2 texelSize = vec2(1.0 / float(srcWidth), 1.0 / float(srcHeight));
+    vec2 currCenterUV = (vec2(gridCoord) * searchScale + vec2(searchScale * 0.5)) * texelSize;
+
+    // Diamond Search (LDSP followed by SDSP)
+    vec2 bestVector = vec2(0.0, 0.0);
+    float bestSAD = computeBlockSAD(currCenterUV, bestVector, texelSize);
+
+    // If initial difference is already very small, pixel is static (early termination)
+    if (bestSAD < 0.02) {
+        imageStore(outFlow, gridCoord, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Large Diamond Search Pattern (step = 4)
+    const vec2 ldsp[8] = vec2[8](
+        vec2( 4.0,  0.0), vec2(-4.0,  0.0), vec2( 0.0,  4.0), vec2( 0.0, -4.0),
+        vec2( 2.0,  2.0), vec2(-2.0,  2.0), vec2( 2.0, -2.0), vec2(-2.0, -2.0)
+    );
+
+    int maxIterations = 3;
+    for (int iter = 0; iter < maxIterations; ++iter) {
+        vec2 iterBestVector = bestVector;
+        float iterBestSAD = bestSAD;
+
+        for (int i = 0; i < 8; ++i) {
+            vec2 cand = bestVector + ldsp[i];
+            float sad = computeBlockSAD(currCenterUV, cand, texelSize);
+            if (sad < iterBestSAD) {
+                iterBestSAD = sad;
+                iterBestVector = cand;
+            }
+        }
+
+        if (iterBestVector == bestVector) {
+            break; // Center point reached minimum
+        }
+        bestVector = iterBestVector;
+        bestSAD = iterBestSAD;
+    }
+
+    // Small Diamond Search Pattern (step = 1 refinement)
+    const vec2 sdsp[4] = vec2[4](
+        vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0)
+    );
+
+    for (int i = 0; i < 4; ++i) {
+        vec2 cand = bestVector + sdsp[i];
+        float sad = computeBlockSAD(currCenterUV, cand, texelSize);
+        if (sad < bestSAD) {
+            bestSAD = sad;
+            bestVector = cand;
+        }
+    }
+
+    // Store motion vector (in pixels)
+    imageStore(outFlow, gridCoord, vec4(bestVector.x, bestVector.y, 0.0, 0.0));
+}
+

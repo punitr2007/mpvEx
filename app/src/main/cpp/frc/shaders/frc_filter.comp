@@ -1,0 +1,51 @@
+#version 450
+// frc_filter.comp - Vector Field Outlier Removal and Refinement
+// Applies a 5x5 median filter on coarse motion vector field.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D rawFlow;
+layout(binding = 1, rg16f) writeonly uniform image2D refinedFlow;
+
+layout(push_constant) uniform FilterPushConstants {
+    int gridWidth;
+    int gridHeight;
+};
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= gridWidth || coord.y >= gridHeight) return;
+
+    vec2 texelSize = vec2(1.0 / float(gridWidth), 1.0 / float(gridHeight));
+
+    // Gather 5x5 neighborhood into arrays
+    float vx[25];
+    float vy[25];
+    int count = 0;
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            ivec2 sampleCoord = clamp(coord + ivec2(dx, dy), ivec2(0), ivec2(gridWidth - 1, gridHeight - 1));
+            vec2 v = texelFetch(rawFlow, sampleCoord, 0).xy;
+            vx[count] = v.x;
+            vy[count] = v.y;
+            count++;
+        }
+    }
+
+    // Partial selection sort to find median (index 12 of 25 elements)
+    for (int i = 0; i <= 12; ++i) {
+        int min_x = i;
+        int min_y = i;
+        for (int j = i + 1; j < 25; ++j) {
+            if (vx[j] < vx[min_x]) min_x = j;
+            if (vy[j] < vy[min_y]) min_y = j;
+        }
+        if (min_x != i) { float t = vx[i]; vx[i] = vx[min_x]; vx[min_x] = t; }
+        if (min_y != i) { float t = vy[i]; vy[i] = vy[min_y]; vy[min_y] = t; }
+    }
+
+    vec2 medianVector = vec2(vx[12], vy[12]);
+    imageStore(refinedFlow, coord, vec4(medianVector.x, medianVector.y, 0.0, 0.0));
+}
+

@@ -251,6 +251,23 @@
   <string name="anime4k_quality_fast">Fast</string>
   <string name="anime4k_quality_balanced">Balanced</string>
   <string name="anime4k_quality_high">High</string>
+
+  <!-- Motion & Video Enhancement Preferences -->
+  <string name="pref_motion_title">Motion Smoothing &amp; Enhancements</string>
+  <string name="pref_motion_summary">Temporal resampling, FSR sharpening, hardware benchmark</string>
+  <string name="pref_motion_enable_title">Enable Motion Smoothing</string>
+  <string name="pref_motion_enable_summary">Smooths judder and panning via mpv temporal resampling</string>
+  <string name="pref_motion_tscale_title">Temporal Interpolation Algorithm</string>
+  <string name="pref_motion_target_mode_title">Target Refresh Mode</string>
+  <string name="pref_motion_fsr_title">AMD FidelityFX FSR Sharpening</string>
+  <string name="pref_motion_fsr_summary">Robust Contrast-Adaptive Sharpening (RCAS) for crisp edges</string>
+  <string name="pref_motion_fsr_sharpness_title">FSR Sharpness Level</string>
+  <string name="pref_motion_protect_vfr_title">Protect Variable Frame Rate (VFR)</string>
+  <string name="pref_motion_protect_vfr_summary">Automatically suspends temporal resampling on VFR clips to prevent judder</string>
+  <string name="pref_motion_benchmark_title">Hardware Benchmark &amp; Profiler</string>
+  <string name="pref_motion_benchmark_summary">Measures real frame render times and recommends optimal settings for your device</string>
+  <string name="pref_motion_hwdec_notice">Note: Motion smoothing and shaders require Copy-back Hardware Decoding (mediacodec-copy), which will be used automatically when active.</string>
+
   <string name="pref_about_title">About</string>
   <string name="pref_about_summary">Acknowledgments, licenses</string>
   <string name="pref_about_oss_libraries">Libraries</string>

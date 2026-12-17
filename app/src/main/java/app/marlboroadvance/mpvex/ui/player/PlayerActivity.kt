@@ -1,4 +1,4 @@
-﻿package app.marlboroadvance.mpvex.ui.player
+package app.marlboroadvance.mpvex.ui.player
 
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -37,6 +37,10 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import app.marlboroadvance.mpvex.database.entities.PlaybackStateEntity
 import app.marlboroadvance.mpvex.databinding.PlayerLayoutBinding
+import app.marlboroadvance.mpvex.domain.motion.MotionManager
+import app.marlboroadvance.mpvex.preferences.LsfgPreferences
+import app.marlboroadvance.mpvex.preferences.MotionPreferences
+import app.marlboroadvance.mpvex.preferences.MotionMethod
 import app.marlboroadvance.mpvex.domain.playbackstate.repository.PlaybackStateRepository
 import app.marlboroadvance.mpvex.preferences.AdvancedPreferences
 import app.marlboroadvance.mpvex.preferences.AudioPreferences
@@ -56,6 +60,8 @@ import `is`.xyz.mpv.MPVNode
 import `is`.xyz.mpv.Utils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.android.ext.android.inject
@@ -137,6 +143,13 @@ class PlayerActivity :
    * Preferences for browser settings.
    */
   private val browserPreferences: BrowserPreferences by inject()
+
+  /**
+   * Motion and frame interpolation manager.
+   */
+  private val motionManager: MotionManager by inject()
+  private val lsfgPreferences: LsfgPreferences by inject()
+  private val motionPreferences: MotionPreferences by inject()
 
   /**
    * Manager for file operations.
@@ -401,7 +414,7 @@ class PlayerActivity :
     // Set HTTP headers (including referer) BEFORE playing the file
     setHttpHeadersFromExtras(intent.extras)
 
-    getPlayableUri(intent)?.let(player::playFile)
+    getPlayableUri(intent)?.let(player::play)
 
     // Only set orientation immediately if NOT in Video mode
     // For Video mode, wait for video-params/aspect to become available
@@ -414,6 +427,34 @@ class PlayerActivity :
 
     window.attributes.layoutInDisplayCutoutMode =
       WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+      setShowWhenLocked(true)
+      setTurnScreenOn(true)
+    }
+    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+    // Request high display refresh rate (144Hz/120Hz) to prevent LTPO downclocking to 24Hz during playback
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay
+      val modes = activeDisplay?.supportedModes ?: emptyArray()
+      val maxMode = modes.maxByOrNull { it.refreshRate }
+      if (maxMode != null) {
+        val layoutParams = window.attributes
+        layoutParams.preferredDisplayModeId = maxMode.modeId
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          layoutParams.preferredRefreshRate = maxMode.refreshRate
+        }
+        window.attributes = layoutParams
+      }
+    }
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) {
+      player.applySurfaceFrameRate()
+    }
   }
 
   override fun attachBaseContext(newBase: Context?) {
@@ -632,6 +673,10 @@ class PlayerActivity :
       // Now safe to destroy MPV as internal threads have had time to shut down
       MPVLib.destroy()
       mpvInitialized = false
+      motionManager.onLsfgSessionStopped = null
+      motionManager.stopLsfgSession() // LSFG: cleanup on exit
+      motionManager.onFrcSessionStopped = null
+      motionManager.stopFrcSession() // FRC: cleanup on exit
     }.onFailure { e ->
       Log.e(TAG, "Error cleaning up MPV", e)
     }
@@ -658,6 +703,133 @@ class PlayerActivity :
   }
 
   @RequiresApi(Build.VERSION_CODES.P)
+  fun isCurrentVideoHdr(): Boolean {
+    return runCatching {
+      val gamma = MPVLib.getPropertyString("video-params/gamma")?.lowercase() ?: ""
+      val primaries = MPVLib.getPropertyString("video-params/primaries")?.lowercase() ?: ""
+      val colormatrix = MPVLib.getPropertyString("video-params/colormatrix")?.lowercase() ?: ""
+      val pixelformat = MPVLib.getPropertyString("video-params/pixelformat")?.lowercase() ?: ""
+      val sigPeak = MPVLib.getPropertyDouble("video-params/sig-peak") ?: 1.0
+
+      val isHdrParams = gamma in listOf("pq", "hlg", "dovi", "smpte2084") ||
+          primaries in listOf("bt.2020", "dci-p3") ||
+          colormatrix.contains("2020") ||
+          colormatrix.contains("dolbyvision") ||
+          pixelformat.contains("10") ||
+          pixelformat.contains("p010") ||
+          (pixelformat.contains("nv12") && gamma == "pq") ||
+          sigPeak > 1.0 ||
+          lsfgPreferences.hdrMode.get()
+
+      Log.d(TAG, "isCurrentVideoHdr: isHdr=$isHdrParams (gamma=$gamma, prim=$primaries, colormatrix=$colormatrix, pixfmt=$pixelformat, sigPeak=$sigPeak)")
+      isHdrParams
+    }.getOrDefault(false)
+  }
+
+  fun syncMotionSmoothing() {
+    val maxSupportedRate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      display?.supportedModes?.maxByOrNull { it.refreshRate }?.refreshRate ?: display?.refreshRate ?: 60f
+    } else {
+      @Suppress("DEPRECATION")
+      windowManager.defaultDisplay.refreshRate
+    }
+    motionManager.applyOptions(isInitTime = false, displayRefreshRate = maxSupportedRate)
+    player.applySurfaceFrameRate()
+    player.applySvpFlow()
+
+    val isFrc = motionPreferences.enableMotionSmoothing.get() &&
+        motionPreferences.motionMethod.get() == MotionMethod.VULKAN_FRC
+
+    val isLsfg = !isFrc && motionPreferences.enableMotionSmoothing.get() &&
+        (motionPreferences.motionMethod.get() == MotionMethod.LSFG_FRAMEGEN ||
+         lsfgPreferences.enableLsfg.get())
+
+    if (isFrc) {
+      val session = motionManager.getOrCreateFrcSession()
+      lifecycleScope.launch(Dispatchers.IO) {
+        while (!isFinishing && !isDestroyed) {
+          kotlinx.coroutines.delay(2000)
+          if (session.isActive.value) {
+            session.refreshStats()
+            val s = session.stats.value
+            Log.i("FRC", "Vulkan FRC Stats: posted=${s.postedFrames}, gen=${s.generatedFrames}, gpu=${"%.2f".format(s.avgComputeMs)}ms")
+          }
+        }
+      }
+    } else {
+      if (motionManager.frcSession?.isActive?.value == true) {
+        player.holder.surface?.let { player.switchSurface(it) }
+        motionManager.stopFrcSession()
+      }
+    }
+
+    if (isLsfg) {
+      lifecycleScope.launch(Dispatchers.IO) {
+        try {
+          val session = motionManager.getOrCreateLsfgSession()
+          if (!session.areShadersReady()) {
+            session.prepare(lsfgPreferences.dllPath.get())
+          }
+          if (!session.areShadersReady()) {
+            Log.w(TAG, "LSFG shaders not ready, falling back to display-resample")
+            withContext(Dispatchers.Main) {
+              motionPreferences.motionMethod.set(MotionMethod.DISPLAY_RESAMPLE)
+              motionManager.applyOptions(isInitTime = false, displayRefreshRate = maxSupportedRate)
+            }
+            return@launch
+          }
+          val w = MPVLib.getPropertyInt("video-params/w") ?: 1920
+          val h = MPVLib.getPropertyInt("video-params/h") ?: 1080
+          val outputSurface = player.holder.surface
+          if (outputSurface != null && outputSurface.isValid) {
+            val inputSurface = session.prepareInputSurface(w, h)
+            withContext(Dispatchers.Main) {
+              player.switchSurface(inputSurface)
+              MPVLib.setPropertyBoolean("pause", false)
+            }
+            Log.i("LSFG", "mpv switched to inputSurface; outputSurface is now free for Vulkan")
+
+            val started = session.startContext(
+              outputSurface = outputSurface,
+              width  = w,
+              height = h,
+            )
+            if (!started) {
+              Log.w(TAG, "LSFG startContext failed, falling back to display-resample")
+              withContext(Dispatchers.Main) {
+                player.switchSurface(outputSurface)
+                motionPreferences.motionMethod.set(MotionMethod.DISPLAY_RESAMPLE)
+                motionManager.applyOptions(isInitTime = false, displayRefreshRate = maxSupportedRate)
+              }
+            } else {
+              Log.i("LSFG", "LSFG frame generation pipeline is ACTIVE and projecting to display!")
+              lifecycleScope.launch(Dispatchers.IO) {
+                while (session.isActive.value && !isFinishing && !isDestroyed) {
+                  kotlinx.coroutines.delay(2000)
+                  session.refreshStats()
+                  val s = session.stats.value
+                  Log.i("LSFG", "LSFG FPS Stats: posted=${s.postedFrames}, gen=${s.generatedFrames}, uniq=${s.uniqueCaptures}")
+                }
+              }
+            }
+          }
+        } catch (t: Throwable) {
+          Log.e(TAG, "Error in syncMotionSmoothing LSFG launch", t)
+          withContext(Dispatchers.Main) {
+            player.holder.surface?.let { player.switchSurface(it) }
+            motionPreferences.motionMethod.set(MotionMethod.DISPLAY_RESAMPLE)
+            motionManager.applyOptions(isInitTime = false, displayRefreshRate = maxSupportedRate)
+          }
+        }
+      }
+    } else {
+      if (motionManager.lsfgSession?.isActive?.value == true) {
+        player.holder.surface?.let { player.switchSurface(it) }
+        motionManager.stopLsfgSession()
+      }
+    }
+  }
+
   override fun onPause() {
     runCatching {
       val isInPip = isInPictureInPictureMode
@@ -871,6 +1043,34 @@ class PlayerActivity :
 
     // Add observer after initialization
     MPVLib.addObserver(playerObserver)
+
+    motionManager.onLsfgSessionStopped = {
+      runOnUiThread {
+        val s = player.holder.surface
+        if (s != null && s.isValid) {
+          player.switchSurface(s)
+        }
+      }
+    }
+
+    val observeMotionPref: (app.marlboroadvance.mpvex.preferences.preference.Preference<*>) -> Unit = { pref ->
+      lifecycleScope.launch {
+        pref.changes().drop(1).collect {
+          if (!isFinishing && !isDestroyed && player.holder.surface?.isValid == true) {
+            syncMotionSmoothing()
+          }
+        }
+      }
+    }
+    observeMotionPref(motionPreferences.enableMotionSmoothing)
+    observeMotionPref(motionPreferences.motionMethod)
+    observeMotionPref(motionPreferences.motionTargetMode)
+    observeMotionPref(motionPreferences.svpQuality)
+    observeMotionPref(motionPreferences.svpMatchDisplay)
+    observeMotionPref(lsfgPreferences.enableLsfg)
+    observeMotionPref(lsfgPreferences.multiplier)
+    observeMotionPref(lsfgPreferences.flowScale)
+    observeMotionPref(lsfgPreferences.hdrMode)
   }
 
   /**
@@ -1629,6 +1829,7 @@ class PlayerActivity :
     when (eventId) {
       MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
         handleFileLoaded()
+        player.applySvpFlow()
         isReady = true
       }
 
@@ -1697,6 +1898,9 @@ class PlayerActivity :
           // Apply standard aspect mode (Fit, Crop, or Stretch)
           viewModel.changeVideoAspect(savedAspect, showUpdate = false)
         }
+
+        // Re-apply motion smoothing and frame interpolation for loaded file
+        syncMotionSmoothing()
       }
     }
 

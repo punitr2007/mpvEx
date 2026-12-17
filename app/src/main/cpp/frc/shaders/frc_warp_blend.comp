@@ -1,0 +1,71 @@
+#version 450
+// frc_warp_blend.comp - Motion-Compensated Bidirectional Warp and Synthesis
+// Warps previous and current frames along motion trajectories and blends with occlusion mask.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D prevFrame;
+layout(binding = 1) uniform sampler2D currFrame;
+layout(binding = 2) uniform sampler2D motionFlow;
+layout(binding = 3, rgba8) writeonly uniform image2D outFrame;
+
+layout(push_constant) uniform WarpPushConstants {
+    int width;
+    int height;
+    float t;                   // Interpolation time factor: 0.0 (prev) to 1.0 (curr), e.g. 0.5
+    float sceneCutThreshold;   // Photometric cut-off threshold to prevent warping across scene cuts
+    float occlusionSensitivity;// Sensitivity for occlusion masking
+};
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    if (pixelCoord.x >= width || pixelCoord.y >= height) return;
+
+    vec2 uv = (vec2(pixelCoord) + vec2(0.5)) / vec2(float(width), float(height));
+
+    // Sample refined motion vector (interpolated via hardware bilerp texture sampling)
+    vec2 mv = texture(motionFlow, uv).xy;
+
+    // Check for extreme vector magnitude indicating scene cut or invalid motion
+    float mvMagSq = dot(mv, mv);
+    if (mvMagSq > sceneCutThreshold * sceneCutThreshold) {
+        // Fall back to simple temporal blend (cross-fade) to prevent tearing
+        vec4 p = texture(prevFrame, uv);
+        vec4 c = texture(currFrame, uv);
+        imageStore(outFrame, pixelCoord, mix(p, c, t));
+        return;
+    }
+
+    // Bidirectional displacement:
+    // Move backwards from intermediate time t to frame 0 (-t * mv)
+    // Move forwards from intermediate time t to frame 1 ((1 - t) * mv)
+    vec2 pixelSize = vec2(1.0 / float(width), 1.0 / float(height));
+    vec2 prevUV = uv - (t * mv) * pixelSize;
+    vec2 currUV = uv + ((1.0 - t) * mv) * pixelSize;
+
+    // Clamped boundary check
+    prevUV = clamp(prevUV, vec2(0.001), vec2(0.999));
+    currUV = clamp(currUV, vec2(0.001), vec2(0.999));
+
+    vec4 samplePrev = texture(prevFrame, prevUV);
+    vec4 sampleCurr = texture(currFrame, currUV);
+
+    // Occlusion detection: photometric difference between warped samples
+    vec3 colorDiff = abs(samplePrev.rgb - sampleCurr.rgb);
+    float photoError = dot(colorDiff, vec3(0.333333));
+
+    // Compute occlusion weighting factor [0.0 = clean motion match, 1.0 = occluded edge]
+    float occlusionWeight = clamp(photoError * occlusionSensitivity, 0.0, 1.0);
+
+    // Standard bidirectional motion-compensated synthesis
+    vec4 motionCompensated = mix(samplePrev, sampleCurr, t);
+
+    // Non-motion direct cross-fade as fallback in occluded regions
+    vec4 directBlend = mix(texture(prevFrame, uv), texture(currFrame, uv), t);
+
+    // Blend motion-compensated color with direct blend based on occlusion factor
+    vec4 finalColor = mix(motionCompensated, directBlend, occlusionWeight);
+
+    imageStore(outFrame, pixelCoord, finalColor);
+}
+

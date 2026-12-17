@@ -985,6 +985,7 @@ fun PlayerControls(
               hideBackground = hideBackground,
               onBackPress = onBackPress,
               onOpenSheet = onOpenSheet,
+              onOpenPanel = onOpenPanel,
               viewModel = viewModel,
             )
           } else {

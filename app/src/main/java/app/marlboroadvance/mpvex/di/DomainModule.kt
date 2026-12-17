@@ -1,6 +1,9 @@
 package app.marlboroadvance.mpvex.di
 
 import app.marlboroadvance.mpvex.domain.anime4k.Anime4KManager
+import app.marlboroadvance.mpvex.domain.motion.MotionManager
+import app.marlboroadvance.mpvex.domain.lsfg.NativeLsfgEngine
+import app.marlboroadvance.mpvex.domain.motion.RifeModelManager
 import app.marlboroadvance.mpvex.repository.wyzie.WyzieSearchRepository
 import okhttp3.OkHttpClient
 import org.koin.dsl.module
@@ -16,5 +19,8 @@ val domainModule = module {
             .build()
     }
     single { Anime4KManager(androidContext()) }
+    single { MotionManager(androidContext(), get(), get(), get()) }
+    single { RifeModelManager(androidContext(), get()) }
     single { WyzieSearchRepository(androidContext(), get(), get(), get()) }
 }
+

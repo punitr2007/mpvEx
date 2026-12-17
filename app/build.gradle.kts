@@ -26,6 +26,20 @@ android {
 
     buildConfigField("String", "GIT_SHA", "\"${getCommitSha()}\"")
     buildConfigField("int", "GIT_COUNT", getCommitCount())
+
+    externalNativeBuild {
+      cmake {
+        arguments += "-DANDROID_STL=c++_static"
+        cppFlags += "-std=c++17"
+      }
+    }
+  }
+
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+      version = "3.22.1"
+    }
   }
 
   flavorDimensions += "distribution"
@@ -209,8 +223,8 @@ dependencies {
   implementation(libs.truetype.parser)
   implementation(libs.fsaf)
   implementation(libs.mediainfo.lib)
-  testImplementation("junit:junit:4.13.2")
   // Prefer the LGPL libmpv build with the svpflow filter (native/build/repack-aar.sh); fall back to the stock AAR.
+  testImplementation("junit:junit:4.13.2")
   implementation(
     files(
       if (file("libs/mpv-android-lib-svp.aar").exists()) "libs/mpv-android-lib-svp.aar"

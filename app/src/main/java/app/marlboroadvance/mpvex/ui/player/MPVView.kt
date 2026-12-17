@@ -9,9 +9,13 @@ import android.view.KeyEvent
 import app.marlboroadvance.mpvex.preferences.AdvancedPreferences
 import app.marlboroadvance.mpvex.preferences.AudioPreferences
 import app.marlboroadvance.mpvex.preferences.DecoderPreferences
+import app.marlboroadvance.mpvex.preferences.MotionPreferences
+import app.marlboroadvance.mpvex.preferences.LsfgPreferences
+import app.marlboroadvance.mpvex.domain.lsfg.NativeLsfgEngine
 import app.marlboroadvance.mpvex.preferences.PlayerPreferences
 import app.marlboroadvance.mpvex.preferences.SubtitlesPreferences
 import app.marlboroadvance.mpvex.domain.anime4k.Anime4KManager
+import app.marlboroadvance.mpvex.domain.motion.MotionManager
 import app.marlboroadvance.mpvex.ui.player.PlayerActivity.Companion.TAG
 import app.marlboroadvance.mpvex.ui.player.controls.components.panels.toColorHexString
 import `is`.xyz.mpv.BaseMPVView
@@ -21,6 +25,14 @@ import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import kotlin.reflect.KProperty
 
+import android.os.Build
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.util.Log
+import app.marlboroadvance.mpvex.preferences.MotionTargetMode
+import app.marlboroadvance.mpvex.preferences.MotionMethod
+import app.marlboroadvance.mpvex.ui.preferences.VulkanUtils
+
 class MPVView(
   context: Context,
   attributes: AttributeSet,
@@ -29,11 +41,155 @@ class MPVView(
   private val audioPreferences: AudioPreferences by inject()
   private val playerPreferences: PlayerPreferences by inject()
   private val decoderPreferences: DecoderPreferences by inject()
+  private val motionPreferences: MotionPreferences by inject()
   private val advancedPreferences: AdvancedPreferences by inject()
   private val subtitlesPreferences: SubtitlesPreferences by inject()
   private val anime4kManager: Anime4KManager by inject()
+  private val motionManager: MotionManager by inject()
+  private val lsfgPreferences: LsfgPreferences by inject()
 
   var isExiting = false
+  var currentFilePath: String? = null
+  var targetVideoWidth: Int = 1920
+  var targetVideoHeight: Int = 1080
+
+  fun play(path: String) {
+    currentFilePath = path
+    val isFrc = motionPreferences.enableMotionSmoothing.get() &&
+        motionPreferences.motionMethod.get() == MotionMethod.VULKAN_FRC
+    if (isFrc) {
+      val dm = resources.displayMetrics
+      val w = dm.widthPixels
+      val h = dm.heightPixels
+      targetVideoWidth = w
+      targetVideoHeight = h
+      Log.i(TAG, "play: Initializing FRC at display resolution ${w}x${h}")
+      val session = motionManager.getOrCreateFrcSession()
+      val inputSurface = session.prepareInputSurface(w, h)
+      MPVLib.attachSurface(inputSurface)
+      MPVLib.setPropertyString("force-window", "yes")
+      holder.surface?.let {
+        if (it.isValid) {
+          session.startContext(it, w, h, 2)
+          Log.i(TAG, "play: Dispatching loadfile for FRC: $path")
+          MPVLib.command("loadfile", path)
+        }
+      }
+    } else {
+      playFile(path)
+    }
+  }
+
+  override fun surfaceCreated(holder: SurfaceHolder) {
+    applySurfaceFrameRate(holder)
+    val isFrc = motionPreferences.enableMotionSmoothing.get() &&
+        motionPreferences.motionMethod.get() == MotionMethod.VULKAN_FRC
+    if (isFrc) {
+      Log.i(TAG, "surfaceCreated: Intercepting for Vulkan FRC")
+      val session = motionManager.getOrCreateFrcSession()
+      val bounds = holder.surfaceFrame
+      val w = if (bounds.width() > 0) bounds.width() else targetVideoWidth
+      val h = if (bounds.height() > 0) bounds.height() else targetVideoHeight
+      targetVideoWidth = w
+      targetVideoHeight = h
+      val inputSurface = session.prepareInputSurface(w, h)
+      MPVLib.attachSurface(inputSurface)
+      MPVLib.setPropertyString("force-window", "yes")
+      holder.surface?.let {
+        if (it.isValid) {
+          session.startContext(it, w, h, 2)
+          currentFilePath?.let { filePath ->
+            Log.i(TAG, "surfaceCreated: Dispatching loadfile for FRC: $filePath")
+            MPVLib.command("loadfile", filePath)
+          }
+        }
+      }
+    } else {
+      super.surfaceCreated(holder)
+    }
+  }
+
+  override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+    super.surfaceChanged(holder, format, width, height)
+    applySurfaceFrameRate(holder)
+    if (lsfgPreferences.enableLsfg.get() &&
+        motionManager.lsfgSession?.isActive?.value == true) {
+      holder.surface?.let { motionManager.lsfgSession?.updateOutputSurface(it, width, height) }
+    }
+    if (motionPreferences.enableMotionSmoothing.get() &&
+        motionPreferences.motionMethod.get() == MotionMethod.VULKAN_FRC &&
+        motionManager.frcSession?.isActive?.value == true) {
+      holder.surface?.let { motionManager.frcSession?.updateOutputSurface(it, width, height) }
+    }
+  }
+
+  override fun surfaceDestroyed(holder: SurfaceHolder) {
+    if (motionManager.lsfgSession?.isActive?.value == true) {
+      motionManager.stopLsfgSession()
+    }
+    if (motionManager.frcSession?.isActive?.value == true) {
+      motionManager.stopFrcSession()
+    }
+    super.surfaceDestroyed(holder)
+  }
+
+  /**
+   * Safely switches mpv's render target surface dynamically during playback.
+   */
+  fun switchSurface(newSurface: Surface) {
+    if (isExiting || !newSurface.isValid) return
+    runCatching {
+      MPVLib.attachSurface(newSurface)
+      MPVLib.setPropertyString("force-window", "yes")
+      Log.i(TAG, "Switched mpv surface to: $newSurface")
+    }.onFailure {
+      Log.e(TAG, "Failed to switch mpv surface", it)
+    }
+  }
+
+  /**
+   * Directly sets the hardware display refresh rate on the Surface (Android 11+ / API 30+).
+   * Prevents Android SurfaceFlinger from dropping refresh rate to 24/60Hz during video playback.
+   */
+  fun applySurfaceFrameRate(surfaceHolder: SurfaceHolder? = holder, explicitFps: Float? = null) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      runCatching {
+        val surface = surfaceHolder?.surface ?: return
+        if (!surface.isValid) return
+
+        val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) context.display else null
+        val maxPanelFps = activeDisplay?.supportedModes?.maxByOrNull { it.refreshRate }?.refreshRate ?: 60f
+
+        val motionEnabled = motionPreferences.enableMotionSmoothing.get()
+        val targetFps = explicitFps ?: if (motionEnabled) {
+          when (motionPreferences.motionTargetMode.get()) {
+            MotionTargetMode.MATCH_DISPLAY -> maxPanelFps
+            MotionTargetMode.DOUBLE_FPS -> 60f
+          }
+        } else {
+          0f // 0f resets surface frame rate to system default when motion smoothing is off
+        }
+
+        if (targetFps > 0f) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            surface.setFrameRate(targetFps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ALWAYS)
+          } else {
+            surface.setFrameRate(targetFps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+          }
+          Log.d(TAG, "Applied Surface.setFrameRate: $targetFps Hz (Max panel: $maxPanelFps Hz)")
+        } else {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            surface.clearFrameRate()
+          } else {
+            surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+          }
+          Log.d(TAG, "Cleared Surface.setFrameRate (motion smoothing disabled)")
+        }
+      }.onFailure {
+        Log.w(TAG, "Failed to apply surface frame rate", it)
+      }
+    }
+  }
 
   fun getVideoOutAspect(): Double? {
     // Try to get aspect from video-params/aspect first
@@ -97,18 +253,41 @@ class MPVView(
   override fun initOptions() {
     val profile = decoderPreferences.profile.get()
     MPVLib.setOptionString("profile", profile)
-    setVo(if (decoderPreferences.gpuNext.get()) "gpu-next" else "gpu")
     
-    // Set GPU API context (Vulkan or OpenGL)
-    if (decoderPreferences.useVulkan.get()) {
+    // Set GPU API context (Vulkan or OpenGL fallback)
+    val isVulkan = decoderPreferences.useVulkan.get() && VulkanUtils.isVulkanSupported(context)
+    val isGpuNext = decoderPreferences.gpuNext.get() || isVulkan
+    setVo(if (isGpuNext) "gpu-next" else "gpu")
+    if (isVulkan) {
       MPVLib.setOptionString("gpu-context", "androidvk")
     }
 
-    // Set hwdec with fallback order: HW+ (mediacodec) -> HW (mediacodec-copy) -> SW (no)
-    MPVLib.setOptionString(
-      "hwdec",
-      if (decoderPreferences.tryHWDecoding.get()) "mediacodec,mediacodec-copy,no" else "no",
-    )
+    // Determine if shaders / motion smoothing require copy-back hwdec
+    val lsfgEnabled = motionPreferences.enableMotionSmoothing.get() &&
+        motionPreferences.motionMethod.get() == MotionMethod.LSFG_FRAMEGEN &&
+        lsfgPreferences.enableLsfg.get()
+    val isFrc = motionPreferences.enableMotionSmoothing.get() &&
+        motionPreferences.motionMethod.get() == MotionMethod.VULKAN_FRC
+    val motionEnabled = motionPreferences.enableMotionSmoothing.get() || motionPreferences.enableFSR.get()
+    val anime4kEnabled = decoderPreferences.enableAnime4K.get()
+    val needsCopyHwdec = motionEnabled || anime4kEnabled || lsfgEnabled || isFrc
+    if (lsfgEnabled && !NativeLsfgEngine.isEngineLoaded()) {
+      motionManager.initLsfgEngine()
+    }
+
+    if (isFrc || lsfgEnabled) {
+      MPVLib.setOptionString("target-colorspace-hint", "no")
+      MPVLib.setOptionString("fbo-format", "rgba8")
+      MPVLib.setOptionString("dither-depth", "8")
+    }
+
+    // Set hwdec with copy-back fallback if shaders/smoothing active, else direct surface
+    val hwdecValue = if (decoderPreferences.tryHWDecoding.get()) {
+      if (needsCopyHwdec) "mediacodec-copy,mediacodec,no" else "mediacodec,mediacodec-copy,no"
+    } else {
+      "no"
+    }
+    MPVLib.setOptionString("hwdec", hwdecValue)
     MPVLib.setOptionString("hwdec-codecs", "all")
 
     if (decoderPreferences.useYUV420P.get()) {
@@ -147,8 +326,97 @@ class MPVView(
     // Anime4K shader initialization (MUST be in initOptions, not after file load!)
     applyAnime4KShaders()
 
+    // Motion Smoothing & FSR initialization using max panel capability
+    val refreshRate = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+      context.display?.supportedModes?.maxByOrNull { it.refreshRate }?.refreshRate ?: context.display?.refreshRate ?: 60f
+    } else {
+      60f
+    }
+    motionManager.applyOptions(isInitTime = true, displayRefreshRate = refreshRate)
+
     setupSubtitlesOptions()
     setupAudioOptions()
+  }
+
+  // ── svpflow: motion-compensated frame rate conversion on decoded frames, before rendering ─────────────
+
+  private val svpHandler = android.os.Handler(android.os.Looper.getMainLooper())
+  private var svpMonitor: Runnable? = null
+  private var svpOutFps = 0.0
+
+  private fun svpSelected(): Boolean =
+    motionPreferences.enableMotionSmoothing.get() &&
+      motionPreferences.motionMethod.get() == MotionMethod.SVPFLOW &&
+      decoderPreferences.tryHWDecoding.get() &&
+      VulkanUtils.isVulkanSupported(context)
+
+  private fun displayRefreshRates(): List<Float> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      context.display?.supportedModes?.map { it.refreshRate } ?: emptyList()
+    } else {
+      emptyList()
+    }
+
+  /**
+   * Adds the svpflow filter for the loaded file, or removes it when the setting is off. Idempotent: called when a file
+   * loads and whenever the related preferences change. The source rate must be known, so it cannot run at init time.
+   */
+  fun applySvpFlow() {
+    stopSvpMonitor()
+    runCatching { MPVLib.command("vf", "remove", "@svp") }
+    if (!svpSelected()) return
+    val cfps = MPVLib.getPropertyDouble("container-fps") ?: return
+    val (sn, sd) = SvpTargetRate.rationalOf(cfps)
+    val rate = SvpTargetRate.choose(sn, sd, displayRefreshRates(), motionPreferences.svpMatchDisplay.get())
+    if (rate == null) {
+      Log.i(TAG, "svpflow: ${"%.3f".format(cfps)} fps needs no conversion")
+      return
+    }
+    val quality = motionPreferences.svpQuality.get().filterName
+    svpOutFps = rate.first.toDouble() / rate.second
+    Log.i(TAG, "svpflow: $sn/$sd -> ${rate.first}/${rate.second} fps (quality $quality)")
+    MPVLib.command("vf", "add", "@svp:lavfi=[svpflow=fps=${rate.first}/${rate.second}:quality=$quality]")
+    applySurfaceFrameRate(explicitFps = svpOutFps.toFloat())
+    startSvpMonitor()
+  }
+
+  private fun startSvpMonitor() {
+    val fallback = SvpFlowFallback()
+    var lastLogMs = 0L
+    val tick = object : Runnable {
+      override fun run() {
+        if (MPVLib.getPropertyBoolean("pause") == true) {
+          fallback.reset()
+        } else {
+          val pos = MPVLib.getPropertyDouble("time-pos")
+          val delayed = MPVLib.getPropertyInt("vo-delayed-frame-count")
+          val dropped = MPVLib.getPropertyInt("frame-drop-count")
+          val now = android.os.SystemClock.elapsedRealtime()
+          if (pos != null && delayed != null && dropped != null) {
+            if (now - lastLogMs >= 5000) {
+              lastLogMs = now
+              Log.i(TAG, "svpflow: out=%.1f fps delayed=%d dropped=%d".format(MPVLib.getPropertyDouble("estimated-vf-fps") ?: -1.0, delayed, dropped))
+            }
+            if (fallback.onSample(now, (pos * svpOutFps).toLong(), delayed.toLong(), dropped.toLong())) {
+              Log.w(TAG, "svpflow cannot keep up (delayed=$delayed dropped=$dropped), turning it off")
+              runCatching { MPVLib.command("vf", "remove", "@svp") }
+              android.widget.Toast.makeText(context, "Smooth motion turned off: this device cannot keep up", android.widget.Toast.LENGTH_LONG).show()
+              svpMonitor = null
+              applySurfaceFrameRate()
+              return
+            }
+          }
+        }
+        svpHandler.postDelayed(this, 1000)
+      }
+    }
+    svpMonitor = tick
+    svpHandler.postDelayed(tick, 1000)
+  }
+
+  private fun stopSvpMonitor() {
+    svpMonitor?.let { svpHandler.removeCallbacks(it) }
+    svpMonitor = null
   }
 
   override fun observeProperties() {

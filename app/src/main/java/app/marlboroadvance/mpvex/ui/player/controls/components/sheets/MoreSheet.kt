@@ -46,9 +46,17 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.marlboroadvance.mpvex.R
 import app.marlboroadvance.mpvex.domain.anime4k.Anime4KManager
+import app.marlboroadvance.mpvex.domain.motion.MotionManager
+import app.marlboroadvance.mpvex.domain.motion.NativeRifeEngine
+import app.marlboroadvance.mpvex.domain.motion.RifeModelManager
 import app.marlboroadvance.mpvex.preferences.AdvancedPreferences
 import app.marlboroadvance.mpvex.preferences.DecoderPreferences
+import app.marlboroadvance.mpvex.preferences.MotionMethod
+import app.marlboroadvance.mpvex.preferences.MotionPreferences
+import app.marlboroadvance.mpvex.preferences.LsfgPreferences
+import app.marlboroadvance.mpvex.preferences.MotionTargetMode
 import app.marlboroadvance.mpvex.preferences.PlayerPreferences
+import app.marlboroadvance.mpvex.preferences.TscaleAlgorithm
 import app.marlboroadvance.mpvex.preferences.preference.collectAsState
 import app.marlboroadvance.mpvex.presentation.components.PlayerSheet
 import app.marlboroadvance.mpvex.ui.theme.spacing
@@ -69,7 +77,11 @@ fun MoreSheet(
 ) {
   val advancedPreferences = koinInject<AdvancedPreferences>()
   val decoderPreferences = koinInject<DecoderPreferences>()
+  val motionPreferences = koinInject<MotionPreferences>()
   val anime4kManager = koinInject<Anime4KManager>()
+  val motionManager = koinInject<MotionManager>()
+  val lsfgPreferences = koinInject<LsfgPreferences>()
+  val rifeModelManager = koinInject<RifeModelManager>()
   koinInject<PlayerPreferences>()
   val statisticsPage by advancedPreferences.enabledStatisticsPage.collectAsState()
   
@@ -78,9 +90,30 @@ fun MoreSheet(
   val anime4kQuality by decoderPreferences.anime4kQuality.collectAsState()
   val gpuNext by decoderPreferences.gpuNext.collectAsState()
   val useVulkan by decoderPreferences.useVulkan.collectAsState()
+
+  val motionEnabled by motionPreferences.enableMotionSmoothing.collectAsState()
+  val motionMethod by motionPreferences.motionMethod.collectAsState()
+  val motionTargetMode by motionPreferences.motionTargetMode.collectAsState()
+  val tscaleAlgo by motionPreferences.tscaleAlgorithm.collectAsState()
+  val fsrEnabled by motionPreferences.enableFSR.collectAsState()
+  val fsrSharpness by motionPreferences.fsrSharpness.collectAsState()
+  val selectedRifeModel by motionPreferences.selectedRifeModel.collectAsState()
+
+  val discoveredModels = remember { rifeModelManager.getAvailableModels() }
+  val installedModels = remember(discoveredModels) { discoveredModels.filter { it.isFoundOnDevice } }
+  val isNativeRifeAvailable = remember { NativeRifeEngine.isAvailable() }
+  val nativeGpuName = remember { if (isNativeRifeAvailable) NativeRifeEngine.getGpuName(0) else "N/A" }
   
   val context = LocalContext.current
-val scope = rememberCoroutineScope()
+  val scope = rememberCoroutineScope()
+
+  val refreshDisplayRate = remember {
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+      context.display?.supportedModes?.maxByOrNull { it.refreshRate }?.refreshRate
+        ?: context.display?.refreshRate
+        ?: 60f
+    } else 60f
+  }
 
   PlayerSheet(
     onDismissRequest,
@@ -169,8 +202,17 @@ val scope = rememberCoroutineScope()
               )
             },
             onClick = {
-              if ((page == 0) xor (statisticsPage == 0)) MPVLib.command("script-binding", "stats/display-stats-toggle")
-              if (page != 0) MPVLib.command("script-binding", "stats/display-page-$page")
+              if (page == 0) {
+                if (statisticsPage != 0) {
+                  MPVLib.command("script-binding", "stats/display-stats-toggle")
+                }
+              } else {
+                if (statisticsPage == 0) {
+                  MPVLib.command("script-binding", "stats/display-stats-toggle")
+                }
+                MPVLib.command("script-binding", "stats/display-page-$page")
+                MPVLib.command("script-message-to", "stats", "display-page", page.toString())
+              }
               advancedPreferences.enabledStatisticsPage.set(page)
             },
             selected = statisticsPage == page,
@@ -285,9 +327,179 @@ val scope = rememberCoroutineScope()
           }
         }
       }
+
+      // Motion Smoothing & RIFE Interpolation Quick Controls
+      Text(
+        text = "Motion Smoothing & Interpolation",
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.primary,
+      )
+
+      // Row 1: Primary Motion Mode
+      LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
+      ) {
+        item {
+          FilterChip(
+            label = { Text("Smoothing: Off") },
+            selected = !motionEnabled,
+            onClick = {
+              motionPreferences.enableMotionSmoothing.set(false)
+              scope.launch(Dispatchers.IO) {
+                motionManager.applyOptions(isInitTime = false, displayRefreshRate = refreshDisplayRate)
+              }
+            },
+          )
+        }
+        item {
+          FilterChip(
+            label = { Text("Smooth ${refreshDisplayRate.toInt()}Hz") },
+            selected = motionEnabled && motionMethod == MotionMethod.DISPLAY_RESAMPLE && motionTargetMode == MotionTargetMode.MATCH_DISPLAY,
+            onClick = {
+              motionPreferences.enableMotionSmoothing.set(true)
+              motionPreferences.motionMethod.set(MotionMethod.DISPLAY_RESAMPLE)
+              motionPreferences.motionTargetMode.set(MotionTargetMode.MATCH_DISPLAY)
+              scope.launch(Dispatchers.IO) {
+                motionManager.applyOptions(isInitTime = false, displayRefreshRate = refreshDisplayRate)
+              }
+            },
+          )
+        }
+        item {
+          FilterChip(
+            label = { Text("2x Double FPS") },
+            selected = motionEnabled && motionMethod == MotionMethod.DISPLAY_RESAMPLE && motionTargetMode == MotionTargetMode.DOUBLE_FPS,
+            onClick = {
+              motionPreferences.enableMotionSmoothing.set(true)
+              motionPreferences.motionMethod.set(MotionMethod.DISPLAY_RESAMPLE)
+              motionPreferences.motionTargetMode.set(MotionTargetMode.DOUBLE_FPS)
+              scope.launch(Dispatchers.IO) {
+                motionManager.applyOptions(isInitTime = false, displayRefreshRate = refreshDisplayRate)
+              }
+            },
+          )
+        }
+        item {
+          FilterChip(
+            label = { Text("MCI 60fps Filter") },
+            selected = motionEnabled && motionMethod == MotionMethod.FILTER_MCI,
+            onClick = {
+              motionPreferences.enableMotionSmoothing.set(true)
+              motionPreferences.motionMethod.set(MotionMethod.FILTER_MCI)
+              scope.launch(Dispatchers.IO) {
+                motionManager.applyOptions(isInitTime = false, displayRefreshRate = refreshDisplayRate)
+              }
+            },
+          )
+        }
+        item {
+          FilterChip(
+            label = { Text("LSFG FrameGen") },
+            selected = motionEnabled && motionMethod == MotionMethod.LSFG_FRAMEGEN,
+            onClick = {
+              motionPreferences.enableMotionSmoothing.set(true)
+              motionPreferences.motionMethod.set(MotionMethod.LSFG_FRAMEGEN)
+              lsfgPreferences.enableLsfg.set(true)
+              scope.launch(Dispatchers.IO) {
+                motionManager.applyOptions(isInitTime = false, displayRefreshRate = refreshDisplayRate)
+              }
+            },
+          )
+        }
+      }
+
+      // Row 2: Resampling Filter Algorithm (when Display Resampling is active)
+      if (motionEnabled && motionMethod == MotionMethod.DISPLAY_RESAMPLE) {
+        Text(
+          text = "Interpolation Filter Algorithm",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.secondary,
+        )
+        LazyRow(
+          horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
+        ) {
+          items(listOf(TscaleAlgorithm.MITCHELL, TscaleAlgorithm.SPLINE, TscaleAlgorithm.OVERSAMPLE, TscaleAlgorithm.BICUBIC)) { algo ->
+            FilterChip(
+              label = { Text(algo.displayName.substringBefore(" ")) },
+              selected = tscaleAlgo == algo,
+              onClick = {
+                motionPreferences.tscaleAlgorithm.set(algo)
+                scope.launch(Dispatchers.IO) {
+                  motionManager.applyOptions(isInitTime = false, displayRefreshRate = refreshDisplayRate)
+                }
+              },
+            )
+          }
+        }
+      }
+
+      // Row 3: FSR RCAS Upscale & Sharpening
+      Text(
+        text = "FSR RCAS Upscale & Sharpening",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.secondary,
+      )
+      LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
+      ) {
+        item {
+          FilterChip(
+            label = { Text("FSR: Off") },
+            selected = !fsrEnabled,
+            onClick = {
+              motionPreferences.enableFSR.set(false)
+              scope.launch(Dispatchers.IO) {
+                motionManager.applyOptions(isInitTime = false, displayRefreshRate = refreshDisplayRate)
+              }
+            },
+          )
+        }
+        items(listOf(0.25f, 0.50f, 0.75f, 1.00f)) { sharpness ->
+          FilterChip(
+            label = { Text("FSR ${(sharpness * 100).toInt()}%") },
+            selected = fsrEnabled && (kotlin.math.abs(fsrSharpness - sharpness) < 0.05f),
+            onClick = {
+              motionPreferences.enableFSR.set(true)
+              motionPreferences.fsrSharpness.set(sharpness)
+              scope.launch(Dispatchers.IO) {
+                motionManager.applyOptions(isInitTime = false, displayRefreshRate = refreshDisplayRate)
+              }
+            },
+          )
+        }
+      }
+
+      // Row 4: RIFE Neural Models
+      if (installedModels.isNotEmpty()) {
+        Text(
+          text = "RIFE Neural Model ($nativeGpuName)",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.secondary,
+        )
+        LazyRow(
+          horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
+        ) {
+          items(installedModels) { model ->
+            FilterChip(
+              label = { Text(model.displayName.replace("RIFE ", "")) },
+              selected = selectedRifeModel == model.id,
+              onClick = {
+                motionPreferences.selectedRifeModel.set(model.id)
+                scope.launch(Dispatchers.IO) {
+                  motionManager.applyOptions(isInitTime = false, displayRefreshRate = refreshDisplayRate)
+                  runCatching {
+                    MPVLib.command("show-text", "RIFE Model: ${model.displayName}", "2000")
+                  }
+                }
+              },
+            )
+          }
+        }
+      }
     }
   }
 }
+
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable

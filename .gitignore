@@ -13,3 +13,9 @@ app/release
 /app/standard/
 /app/fdroid/
 /app/playstore/
+# prebuilt third-party / generated binaries used by the motion-smoothing work: not redistributed, see docs/wip-binaries.md
+.kotlin/
+app/src/main/cpp/ncnn-android-vulkan/
+app/src/main/cpp/lsfg/*.so
+app/src/main/jniLibs/
+app/libs/*-svpspike.aar

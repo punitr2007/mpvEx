@@ -21,6 +21,8 @@ import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -243,6 +245,46 @@ object PreferencesScreen : Screen {
           
           item {
             PreferenceCard {
+              Preference(
+                title = { Text(text = stringResource(id = R.string.pref_motion_title)) },
+                summary = { 
+                  Text(
+                    text = stringResource(id = R.string.pref_motion_summary),
+                    color = MaterialTheme.colorScheme.outline
+                  ) 
+                },
+                icon = { 
+                  Icon(
+                    Icons.Outlined.Speed, 
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                  ) 
+                },
+                onClick = { backstack.add(MotionPreferencesScreen) },
+              )
+              
+              PreferenceDivider()
+
+              Preference(
+                title = { Text(text = "LSFG Frame Generation") },
+                summary = { 
+                  Text(
+                    text = "Lossless Scaling 3.1 Vulkan frame interpolation, shaders & options",
+                    color = MaterialTheme.colorScheme.outline
+                  ) 
+                },
+                icon = { 
+                  Icon(
+                    Icons.Outlined.AutoAwesome, 
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                  ) 
+                },
+                onClick = { backstack.add(LsfgPreferencesScreen) },
+              )
+
+              PreferenceDivider()
+
               Preference(
 
                 title = { Text(text = stringResource(id = R.string.pref_decoder)) },

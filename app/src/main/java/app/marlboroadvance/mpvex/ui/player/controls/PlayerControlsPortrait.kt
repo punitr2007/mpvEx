@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,101 +47,110 @@ fun TopPlayerControlsPortrait(
   hideBackground: Boolean,
   onBackPress: () -> Unit,
   onOpenSheet: (Sheets) -> Unit,
+  onOpenPanel: (Panels) -> Unit = {},
   viewModel: PlayerViewModel,
 ) {
   val playlistModeEnabled = viewModel.hasPlaylistSupport()
   val clickEvent = LocalPlayerButtonsClickEvent.current
 
-  Column {
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      ControlsGroup {
-        ControlsButton(
-          icon = Icons.AutoMirrored.Default.ArrowBack,
-          onClick = onBackPress,
-          color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
-        )
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween,
+  ) {
+    ControlsGroup {
+      ControlsButton(
+        icon = Icons.AutoMirrored.Default.ArrowBack,
+        onClick = onBackPress,
+        color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
+      )
 
-        val titleInteractionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+      val titleInteractionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
 
-        androidx.compose.foundation.layout.Box(
-          modifier =
-            Modifier
-              .clip(RoundedCornerShape(50))
-              .clickable(
-                enabled = playlistModeEnabled,
-                onClick = {
-                  clickEvent()
-                  onOpenSheet(Sheets.Playlist)
-                },
-              ),
+      androidx.compose.foundation.layout.Box(
+        modifier =
+          Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(
+              enabled = playlistModeEnabled,
+              onClick = {
+                clickEvent()
+                onOpenSheet(Sheets.Playlist)
+              },
+            ),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(50),
+          color =
+            if (hideBackground) {
+              Color.Transparent
+            } else {
+              MaterialTheme.colorScheme.surfaceContainer.copy(
+                alpha = 0.55f,
+              )
+            },
+          contentColor = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
+          tonalElevation = 0.dp,
+          shadowElevation = 0.dp,
+          border =
+            if (hideBackground) {
+              null
+            } else {
+              BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+              )
+            },
         ) {
-          Surface(
-            shape = RoundedCornerShape(50),
-            color =
-              if (hideBackground) {
-                Color.Transparent
-              } else {
-                MaterialTheme.colorScheme.surfaceContainer.copy(
-                  alpha = 0.55f,
-                )
-              },
-            contentColor = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
-            tonalElevation = 0.dp,
-            shadowElevation = 0.dp,
-            border =
-              if (hideBackground) {
-                null
-              } else {
-                BorderStroke(
-                  1.dp,
-                  MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                )
-              },
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.extraSmall),
+            modifier =
+              Modifier.padding(
+                horizontal = MaterialTheme.spacing.medium,
+                vertical = MaterialTheme.spacing.small,
+              ),
           ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.extraSmall),
-              modifier =
-                Modifier.padding(
-                  horizontal = MaterialTheme.spacing.medium,
-                  vertical = MaterialTheme.spacing.small,
-                ),
-            ) {
-              viewModel.getPlaylistInfo()?.let { playlistInfo ->
-                Text(
-                  text = playlistInfo,
-                  textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                  style = MaterialTheme.typography.bodyMedium,
-                  maxLines = 1,
-                  overflow = TextOverflow.Visible,
-                  fontFamily = FontFamily.Monospace,
-                  color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                  text = Typography.bullet.toString(),
-                  textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                  style = MaterialTheme.typography.bodyMedium,
-                  maxLines = 1,
-                  color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
-                  overflow = TextOverflow.Clip,
-                )
-              }
+            viewModel.getPlaylistInfo()?.let { playlistInfo ->
               Text(
-                text = mediaTitle ?: "",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                text = playlistInfo,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Visible,
                 fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.primary,
+              )
+              Text(
+                text = Typography.bullet.toString(),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
                 color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f, fill = false),
+                overflow = TextOverflow.Clip,
               )
             }
+            Text(
+              text = mediaTitle ?: "",
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              style = MaterialTheme.typography.bodyMedium,
+              fontFamily = FontFamily.Monospace,
+              color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
+              modifier = Modifier.weight(1f, fill = false),
+            )
           }
         }
       }
+    }
+
+    ControlsGroup {
+      ControlsButton(
+        icon = androidx.compose.material.icons.Icons.Default.MoreVert,
+        onClick = { onOpenSheet(Sheets.More) },
+        onLongClick = { onOpenPanel(Panels.VideoFilters) },
+        color = if (hideBackground) controlColor else MaterialTheme.colorScheme.onSurface,
+      )
     }
   }
 }
