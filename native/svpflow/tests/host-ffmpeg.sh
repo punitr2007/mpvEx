@@ -8,7 +8,7 @@ mkdir -p "$BUILD" && cd "$BUILD"
 [ -f config.h ] || "$SRC/configure" --prefix="$OUT" --disable-everything --disable-doc --disable-ffplay --disable-ffprobe \
   --disable-x86asm --disable-autodetect --toolchain=gcc-asan \
   --enable-ffmpeg --enable-filter=svpflow,showinfo,testsrc2,setpts,fps,format,null,scale,buffer,buffersink \
-  --enable-indev=lavfi --enable-demuxer=lavfi --enable-muxer=framecrc,null \
+  --enable-indev=lavfi --enable-demuxer=lavfi,rawvideo --enable-muxer=framecrc,null,rawvideo \
   --enable-protocol=pipe,file --enable-encoder=rawvideo --enable-decoder=rawvideo,wrapped_avframe --enable-encoder=wrapped_avframe
 make -j"$JOBS" >/dev/null && make install >/dev/null
 echo "$OUT/bin/ffmpeg"
