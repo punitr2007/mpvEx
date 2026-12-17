@@ -172,3 +172,13 @@ If you find mpvExtended useful, consider supporting the development:
    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=marlboro-advance/mpvEx&type=date&legend=top-left" />
  </picture>
 </a>
+
+## Native libraries and licence
+
+mpvEx ships its own build of libmpv and FFmpeg that contains an extra video filter, `svpflow`
+(motion-compensated frame rate conversion on the GPU, `native/svpflow/`). These libraries are built
+**without GPL components**: FFmpeg is LGPL-3.0-or-later (built without `--enable-gpl`), mpv is built with
+`-Dgpl=false` (LGPL-2.1-or-later). They are shared libraries, so you can replace them with your own
+build. `native/NOTICE` lists every bundled library and licence, and `native/build/README.md` explains how
+to rebuild and swap them (`native/build/build-libs.sh`, `native/build/verify-license.sh`).
+
