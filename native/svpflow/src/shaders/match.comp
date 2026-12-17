@@ -1,0 +1,99 @@
+#version 450
+// Hierarchical block matching, one thread per block. Mirrors svpflow_ref.c exactly (integer arithmetic only).
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly  buffer A  { uint d[]; } srcPyr;     // blocks come from this frame
+layout(std430, set = 0, binding = 1) readonly  buffer Rf { uint d[]; } refPyr;     // searched in this frame
+layout(std430, set = 0, binding = 2) readonly  buffer PV { ivec2 v[]; } parentVec;
+layout(std430, set = 0, binding = 3) writeonly buffer OV { ivec2 v[]; } outVec;
+layout(push_constant) uniform P {
+    int w, h;                  // this level
+    int bw, bh, B;             // block grid and size at this level
+    int pbw, pbh, pB;          // parent grid and block size
+    int srcOff, srcPitch, refOff, refPitch;
+    int coarsest, finest, R;
+} pc;
+
+uint rdA(int o) { return (srcPyr.d[uint(o) >> 2] >> ((uint(o) & 3u) * 8u)) & 0xFFu; }
+uint rdB(int o) { return (refPyr.d[uint(o) >> 2] >> ((uint(o) & 3u) * 8u)) & 0xFFu; }
+
+int refsample(int x, int y, ivec2 v)
+{
+    int ix = x + (v.x >> 2), iy = y + (v.y >> 2), fx = v.x & 3, fy = v.y & 3;
+    int x0 = clamp(ix, 0, pc.w - 1), y0 = clamp(iy, 0, pc.h - 1);
+    if (fx == 0 && fy == 0)
+        return int(rdB(pc.refOff + y0 * pc.refPitch + x0));
+    int x1 = clamp(ix + 1, 0, pc.w - 1), y1 = clamp(iy + 1, 0, pc.h - 1);
+    int p00 = int(rdB(pc.refOff + y0 * pc.refPitch + x0)), p10 = int(rdB(pc.refOff + y0 * pc.refPitch + x1));
+    int p01 = int(rdB(pc.refOff + y1 * pc.refPitch + x0)), p11 = int(rdB(pc.refOff + y1 * pc.refPitch + x1));
+    return ((4 - fx) * (4 - fy) * p00 + fx * (4 - fy) * p10 + (4 - fx) * fy * p01 + fx * fy * p11 + 8) >> 4;
+}
+
+// Cost of vector v for the block at (x0,y0). Returns early with a value >= limit as soon as the cost
+// cannot be below `limit`; callers only ever accept strictly smaller costs, so results are unchanged.
+int cost(int x0, int y0, ivec2 v, ivec2 pref, int limit)
+{
+    int sad = (pc.B * (abs(v.x - pref.x) + abs(v.y - pref.y))) >> 2;
+    if (sad >= limit)
+        return sad;
+    for (int j = 0; j < pc.B; j++) {
+        int y = min(y0 + j, pc.h - 1);
+        for (int i = 0; i < pc.B; i++) {
+            int x = min(x0 + i, pc.w - 1);
+            sad += abs(int(rdA(pc.srcOff + y * pc.srcPitch + x)) - refsample(x, y, v));
+        }
+        if (sad >= limit)
+            return sad;
+    }
+    return sad;
+}
+
+const ivec2 NB[8] = ivec2[8](ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1), ivec2(-1, 0), ivec2(1, 0), ivec2(-1, 1), ivec2(0, 1), ivec2(1, 1));
+
+void main()
+{
+    int id = int(gl_GlobalInvocationID.x);
+    if (id >= pc.bw * pc.bh)
+        return;
+    int bx = id % pc.bw, by = id / pc.bw;
+    int x0 = bx * pc.B, y0 = by * pc.B;
+    ivec2 best = ivec2(0), pref = ivec2(0);
+    int bestc;
+
+    {
+        int px = (x0 + pc.B / 2) >> 1, py = (y0 + pc.B / 2) >> 1;
+        int pbx = min(px / pc.pB, pc.pbw - 1), pby = min(py / pc.pB, pc.pbh - 1);
+        int dxq = (px % pc.pB) < pc.pB / 2 ? -1 : 1, dyq = (py % pc.pB) < pc.pB / 2 ? -1 : 1;
+        int qx = clamp(pbx + dxq, 0, pc.pbw - 1), qy = clamp(pby + dyq, 0, pc.pbh - 1);
+        ivec2 cand[5];
+        cand[0] = parentVec.v[pby * pc.pbw + pbx] * 2;
+        cand[1] = parentVec.v[pby * pc.pbw + qx] * 2;
+        cand[2] = parentVec.v[qy * pc.pbw + pbx] * 2;
+        cand[3] = parentVec.v[qy * pc.pbw + qx] * 2;
+        cand[4] = ivec2(0);
+        pref = cand[0]; best = cand[0];
+        bestc = cost(x0, y0, best, pref, 0x7fffffff);
+        for (int i = 1; i < 5; i++) {
+            int c = cost(x0, y0, cand[i], pref, bestc);
+            if (c < bestc) { bestc = c; best = cand[i]; }
+        }
+        for (int it = 0; it < 4; it++) {
+            ivec2 c0 = best; int cb = bestc;
+            for (int n = 0; n < 8; n++) {
+                ivec2 v = best + NB[n] * 4;
+                int c = cost(x0, y0, v, pref, cb);
+                if (c < cb) { cb = c; c0 = v; }
+            }
+            if (cb < bestc) { best = c0; bestc = cb; } else break;
+        }
+    }
+    if (pc.finest != 0) {
+        ivec2 c0 = best; int cb = bestc;
+        for (int n = 0; n < 8; n++) {
+            ivec2 v = best + NB[n] * 2;
+            int c = cost(x0, y0, v, pref, cb);
+            if (c < cb) { cb = c; c0 = v; }
+        }
+        best = c0;
+    }
+    outVec.v[id] = best;
+}

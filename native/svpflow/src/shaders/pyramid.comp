@@ -1,0 +1,47 @@
+#version 450
+// mode 0: luma of the uploaded frame (8 or 16 bit) -> pyramid level 0 as packed 8-bit
+// mode 1: 2x2 box average of the previous level (rounded) -> next level
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) readonly  buffer Src { uint d[]; } src;
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint d[]; } dst;
+layout(push_constant) uniform P {
+    int mode;
+    int srcW, srcH, srcOff, srcPitch;
+    int bps, shift;
+    int dstW, dstH, dstOff, dstPitch;
+} pc;
+
+uint rd8(int byteOff) { return (src.d[uint(byteOff) >> 2] >> ((uint(byteOff) & 3u) * 8u)) & 0xFFu; }
+
+uint luma(int x, int y)
+{
+    int off = pc.srcOff + y * pc.srcPitch + x * pc.bps;
+    if (pc.bps == 1)
+        return rd8(off);
+    uint v = (rd8(off) | (rd8(off + 1) << 8)) >> uint(pc.shift);
+    return min(v, 255u);
+}
+
+uint level(int x, int y) { return rd8(pc.srcOff + y * pc.srcPitch + x); }
+
+void main()
+{
+    int x4 = int(gl_GlobalInvocationID.x) * 4, y = int(gl_GlobalInvocationID.y);
+    if (y >= pc.dstH || x4 >= pc.dstPitch)
+        return;
+    uint packed = 0u;
+    for (int k = 0; k < 4; k++) {
+        int x = x4 + k;
+        uint v = 0u;
+        if (x < pc.dstW) {
+            if (pc.mode == 0) {
+                v = luma(x, y);
+            } else {
+                int x1 = min(x * 2 + 1, pc.srcW - 1), y1 = min(y * 2 + 1, pc.srcH - 1);
+                v = (level(x * 2, y * 2) + level(x1, y * 2) + level(x * 2, y1) + level(x1, y1) + 2u) >> 2;
+            }
+        }
+        packed |= v << (8u * uint(k));
+    }
+    dst.d[uint(pc.dstOff + y * pc.dstPitch + x4) >> 2] = packed;
+}

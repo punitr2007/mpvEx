@@ -4,3 +4,5 @@ native/svpflow/tests/leak.log
 leak.log
 native/svpflow/tests/bench_transfer
 bench_transfer
+test_match
+bench_analyse

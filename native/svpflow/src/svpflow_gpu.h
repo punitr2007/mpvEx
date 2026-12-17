@@ -34,6 +34,21 @@ int svp_gpu_passthrough(SvpGpu *g, int in_slot, int out_slot);
 
 int svp_gpu_lost(const SvpGpu *g);
 
+/* Motion analysis between two uploaded frames (luma only). quality: 0 low, 1 medium, 2 high.
+ * Computes forward (prev blocks into cur) and backward (cur blocks into prev) fields. */
+int svp_gpu_analyse(SvpGpu *g, int prev_slot, int cur_slot, int quality);
+
+/* dir 0 = forward, 1 = backward. Finest (8x8) grid, row-major, quarter-pixel units.
+ * vx/vy must hold svp_grid_dim(w,0) * svp_grid_dim(h,0) entries. */
+int svp_gpu_read_vectors(SvpGpu *g, int dir, int16_t *vx, int16_t *vy, int *blocks_w, int *blocks_h);
+
+/* GPU time of each stage of the last svp_gpu_analyse(), in milliseconds. Returns the number of stages written
+ * (0 when the device has no usable timestamps). `names` points to static strings. */
+int svp_gpu_timings(const SvpGpu *g, const char **names, float *ms, int max);
+
+/* True when the driver offers VK_QCOM_image_processing block matching and it is in use. */
+int svp_gpu_has_qcom_block_match(const SvpGpu *g);
+
 /* Why the last svp_gpu_create() failed (empty after success). Not thread-safe; for logging. */
 const char *svp_gpu_last_error(void);
 

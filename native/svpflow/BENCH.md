@@ -27,3 +27,26 @@ prefers cached+coherent memory, then cached, then device-local coherent, and `SV
 `AHardwareBuffer` import was not built: the staging path already passes the gate, and it would not
 remove a copy (decoded frames arrive in mpv-owned memory, not in our buffers). Revisit only if
 later measurements (Task 8) show transfer as a bottleneck.
+
+## Task 6: motion analysis (pyramid + hierarchical block matching, forward and backward)
+
+`bench_analyse`: 1080p NV12, one new frame per call (one pyramid build, matching in both directions),
+200 iterations with the GPU kept busy (frames pre-generated; an idle GPU downclocks and reads 3x slower).
+Reference device as above. Medium quality = 3 pyramid levels (16x16 blocks at 1/4 and 1/2 resolution,
+8x8 at full resolution, half-pixel refinement at the finest).
+
+| Version | mean | p95 | per stage (ms, one direction) |
+|---|---|---|---|
+| first working version | 28.2 | 29.3 | coarse exhaustive 5.2, L1 1.8, L0 6.1 (pyramid 0.28 total) |
+| + 64-thread workgroup per coarse block, early-exit SAD | 15.6 | 17.3 | coarse 1.6, L1 1.7, L0 3.5-3.7 |
+
+Both versions give exactly the CPU reference's vectors on all test cases (100% of blocks on the
+desktop GPU and on Adreno 735). Quality low and high cost about the same as medium because the
+finest level dominates.
+
+Budget note: analysis runs once per source frame (24 per second), so 15.6 ms is about 37% of a GPU
+second. Task 8 adds roughly 48 synthesis passes per second. The plan's stretch target (analysis under
+4 ms) was not reached with the plain shader; the next step is the hardware block matcher
+(`VK_QCOM_image_processing`, `textureBlockMatch` = 1.0 on this phone), scheduled after the pipeline
+works end to end. Other options if needed: compute the backward field only to level 1 (saves ~3.3 ms),
+cache the source block in registers, subsample SAD at coarse levels.

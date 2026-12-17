@@ -1,9 +1,9 @@
 /*
  * svpflow GPU engine (Vulkan compute). Original work, LGPL-2.1-or-later.
  *
- * Task 5 scope: device, frame slots in host-visible buffers, upload/download with
- * stride handling, and a compute copy. Vulkan is loaded with dlopen so that a missing
- * or broken driver makes svp_gpu_create() return NULL.
+ * Frame slots in host-mapped storage buffers (upload/download with stride handling), a compute
+ * copy, and the motion analysis: luma pyramid plus hierarchical block matching in both directions.
+ * Vulkan is loaded with dlopen so that a missing or broken driver makes svp_gpu_create() return NULL.
  */
 #include <dlfcn.h>
 #include <stdio.h>
@@ -14,28 +14,43 @@
 #include <vulkan/vulkan.h>
 
 #include "svpflow_gpu.h"
+#include "svpflow_ref.h"
 #include "svpflow_spv_copy.h"
+#include "svpflow_spv_pyramid.h"
+#include "svpflow_spv_match.h"
+#include "svpflow_spv_match_coarse.h"
 
 #define VK_FUNCS(X) \
     X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceQueueFamilyProperties) \
-    X(GetPhysicalDeviceMemoryProperties) X(CreateDevice) X(GetDeviceProcAddr)
+    X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceProperties) X(CreateDevice) X(GetDeviceProcAddr)
 #define VK_DEV_FUNCS(X) \
     X(DestroyDevice) X(GetDeviceQueue) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) \
     X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(MapMemory) X(UnmapMemory) \
     X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges) X(CreateShaderModule) X(DestroyShaderModule) \
     X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreatePipelineLayout) X(DestroyPipelineLayout) \
     X(CreateComputePipelines) X(DestroyPipeline) X(CreateDescriptorPool) X(DestroyDescriptorPool) \
-    X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) X(DestroyCommandPool) \
-    X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(ResetCommandBuffer) \
-    X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
-    X(CreateFence) X(DestroyFence) X(ResetFences) X(WaitForFences) X(QueueSubmit)
+    X(ResetDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) \
+    X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
+    X(ResetCommandBuffer) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
+    X(CmdPipelineBarrier) X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) X(CreateFence) X(DestroyFence) X(ResetFences) X(WaitForFences) X(QueueSubmit)
+
+#define MAX_SETS 64
+#define MAX_STAMPS 48
 
 typedef struct {
     VkBuffer       buf;
     VkDeviceMemory mem;
     uint8_t       *map;
     int            coherent;
-} Slot;
+    size_t         size;
+} Buf;
+
+typedef struct {
+    VkShaderModule        shader;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout      layout;
+    VkPipeline            pipe;
+} Pipe;
 
 struct SvpGpu {
     void *lib;
@@ -52,22 +67,32 @@ struct SvpGpu {
     uint32_t         qfam;
     VkPhysicalDeviceMemoryProperties memprops;
 
-    int       width, height, nplanes, bps;
+    int       width, height, nplanes, bps, shift;
     SvpPixFmt fmt;
     int       plane_wbytes[3], plane_rows[3];
     size_t    plane_pitch[3], plane_off[3], frame_bytes;
 
-    Slot slots[SVP_GPU_SLOTS];
+    Buf slots[SVP_GPU_SLOTS];
 
-    VkShaderModule        shader;
-    VkDescriptorSetLayout dsl;
-    VkPipelineLayout      pl;
-    VkPipeline            pipe;
-    VkDescriptorPool      dpool;
-    VkDescriptorSet       dset;
-    VkCommandPool         cpool;
-    VkCommandBuffer       cmd;
-    VkFence               fence;
+    /* analysis */
+    Buf    pyr[SVP_GPU_SLOTS];
+    int    pyr_levels[SVP_GPU_SLOTS];        /* levels currently valid in pyr[slot], 0 = stale */
+    Buf    vec[2][SVP_MAX_LEVELS];           /* [direction][level], ivec2 per block */
+    int    lw[SVP_MAX_LEVELS], lh[SVP_MAX_LEVELS];
+    size_t pyr_off[SVP_MAX_LEVELS], pyr_pitch[SVP_MAX_LEVELS], pyr_bytes;
+
+    Pipe pipe_copy, pipe_pyr, pipe_match, pipe_coarse;
+    VkDescriptorPool dpool;
+    VkCommandPool    cpool;
+    VkCommandBuffer  cmd;
+    VkFence          fence;
+
+    VkQueryPool qpool;
+    float       ts_period;           /* ns per tick, 0 = no timestamps */
+    uint32_t    ts_valid_bits;
+    const char *stamp_name[MAX_STAMPS];
+    float       stamp_ms[MAX_STAMPS];
+    int         nstamps;
 
     int lost;
 };
@@ -86,12 +111,14 @@ int svp_gpu_plane_count(SvpPixFmt fmt)
 int svp_gpu_plane_width_bytes(const SvpGpu *g, int plane) { return g->plane_wbytes[plane]; }
 int svp_gpu_plane_height(const SvpGpu *g, int plane)      { return g->plane_rows[plane]; }
 int svp_gpu_lost(const SvpGpu *g)                         { return g->lost; }
+int svp_gpu_has_qcom_block_match(const SvpGpu *g)         { (void)g; return 0; }
 
 static void geometry(SvpGpu *g)
 {
     int cw = (g->width + 1) / 2, ch = (g->height + 1) / 2;
     int semi = g->fmt == SVP_PIX_NV12 || g->fmt == SVP_PIX_P010;
     g->bps = (g->fmt == SVP_PIX_P010 || g->fmt == SVP_PIX_YUV420P10) ? 2 : 1;
+    g->shift = g->fmt == SVP_PIX_P010 ? 8 : g->fmt == SVP_PIX_YUV420P10 ? 2 : 0;
     g->nplanes = svp_gpu_plane_count(g->fmt);
     g->plane_wbytes[0] = g->width * g->bps;       g->plane_rows[0] = g->height;
     g->plane_wbytes[1] = (semi ? 2 * cw : cw) * g->bps; g->plane_rows[1] = ch;
@@ -103,6 +130,16 @@ static void geometry(SvpGpu *g)
         off += align_up(g->plane_pitch[p] * g->plane_rows[p], 256);
     }
     g->frame_bytes = off;
+
+    size_t poff = 0;                              /* pyramid: packed 8-bit levels, pitch a multiple of 16 */
+    for (int l = 0; l < SVP_MAX_LEVELS; l++) {
+        g->lw[l] = svp_level_dim(g->width, l);
+        g->lh[l] = svp_level_dim(g->height, l);
+        g->pyr_pitch[l] = align_up((size_t)g->lw[l], 16);
+        g->pyr_off[l] = poff;
+        poff += align_up(g->pyr_pitch[l] * g->lh[l], 256);
+    }
+    g->pyr_bytes = poff;
 }
 
 static int load_instance_funcs(SvpGpu *g)
@@ -121,7 +158,7 @@ static int load_device_funcs(SvpGpu *g)
     return 0;
 }
 
-/* Memory type for a host-mapped frame slot. SVPFLOW_XFER=coherent|cached|auto selects the preference. */
+/* Memory type for a host-mapped buffer. SVPFLOW_XFER=coherent|cached|auto selects the preference. */
 static int pick_memory_type(const SvpGpu *g, uint32_t type_bits, int *coherent)
 {
     const char *pref = getenv("SVPFLOW_XFER");
@@ -152,28 +189,44 @@ static int pick_memory_type(const SvpGpu *g, uint32_t type_bits, int *coherent)
     return -1;
 }
 
-static int make_slot(SvpGpu *g, Slot *s)
+static int make_buffer(SvpGpu *g, Buf *b, size_t size)
 {
-    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = g->frame_bytes,
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
     VkMemoryRequirements mr;
     int type;
-    if (g->CreateBuffer(g->dev, &bi, NULL, &s->buf) != VK_SUCCESS)
+    b->size = size;
+    if (g->CreateBuffer(g->dev, &bi, NULL, &b->buf) != VK_SUCCESS)
         return -1;
-    g->GetBufferMemoryRequirements(g->dev, s->buf, &mr);
-    type = pick_memory_type(g, mr.memoryTypeBits, &s->coherent);
+    g->GetBufferMemoryRequirements(g->dev, b->buf, &mr);
+    type = pick_memory_type(g, mr.memoryTypeBits, &b->coherent);
     if (type < 0)
         return -1;
     VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
                                 .memoryTypeIndex = (uint32_t)type };
-    if (g->AllocateMemory(g->dev, &ai, NULL, &s->mem) != VK_SUCCESS)
+    if (g->AllocateMemory(g->dev, &ai, NULL, &b->mem) != VK_SUCCESS)
         return -1;
-    if (g->BindBufferMemory(g->dev, s->buf, s->mem, 0) != VK_SUCCESS)
+    if (g->BindBufferMemory(g->dev, b->buf, b->mem, 0) != VK_SUCCESS)
         return -1;
-    if (g->MapMemory(g->dev, s->mem, 0, VK_WHOLE_SIZE, 0, (void **)&s->map) != VK_SUCCESS)
+    if (g->MapMemory(g->dev, b->mem, 0, VK_WHOLE_SIZE, 0, (void **)&b->map) != VK_SUCCESS)
         return -1;
-    memset(s->map, 0, g->frame_bytes);
+    memset(b->map, 0, size);
     return 0;
+}
+
+static void free_buffer(SvpGpu *g, Buf *b)
+{
+    if (b->map) g->UnmapMemory(g->dev, b->mem);
+    if (b->buf) g->DestroyBuffer(g->dev, b->buf, NULL);
+    if (b->mem) g->FreeMemory(g->dev, b->mem, NULL);
+}
+
+static void free_pipe(SvpGpu *g, Pipe *p)
+{
+    if (p->pipe)   g->DestroyPipeline(g->dev, p->pipe, NULL);
+    if (p->layout) g->DestroyPipelineLayout(g->dev, p->layout, NULL);
+    if (p->dsl)    g->DestroyDescriptorSetLayout(g->dev, p->dsl, NULL);
+    if (p->shader) g->DestroyShaderModule(g->dev, p->shader, NULL);
 }
 
 void svp_gpu_destroy(SvpGpu *g)
@@ -181,18 +234,14 @@ void svp_gpu_destroy(SvpGpu *g)
     if (!g)
         return;
     if (g->dev) {
+        if (g->qpool)  g->DestroyQueryPool(g->dev, g->qpool, NULL);
         if (g->fence)  g->DestroyFence(g->dev, g->fence, NULL);
         if (g->cpool)  g->DestroyCommandPool(g->dev, g->cpool, NULL);
         if (g->dpool)  g->DestroyDescriptorPool(g->dev, g->dpool, NULL);
-        if (g->pipe)   g->DestroyPipeline(g->dev, g->pipe, NULL);
-        if (g->pl)     g->DestroyPipelineLayout(g->dev, g->pl, NULL);
-        if (g->dsl)    g->DestroyDescriptorSetLayout(g->dev, g->dsl, NULL);
-        if (g->shader) g->DestroyShaderModule(g->dev, g->shader, NULL);
-        for (int i = 0; i < SVP_GPU_SLOTS; i++) {
-            if (g->slots[i].map) g->UnmapMemory(g->dev, g->slots[i].mem);
-            if (g->slots[i].buf) g->DestroyBuffer(g->dev, g->slots[i].buf, NULL);
-            if (g->slots[i].mem) g->FreeMemory(g->dev, g->slots[i].mem, NULL);
-        }
+        free_pipe(g, &g->pipe_copy); free_pipe(g, &g->pipe_pyr); free_pipe(g, &g->pipe_match); free_pipe(g, &g->pipe_coarse);
+        for (int i = 0; i < SVP_GPU_SLOTS; i++) { free_buffer(g, &g->slots[i]); free_buffer(g, &g->pyr[i]); }
+        for (int d = 0; d < 2; d++)
+            for (int l = 0; l < SVP_MAX_LEVELS; l++) free_buffer(g, &g->vec[d][l]);
         g->DestroyDevice(g->dev, NULL);
     }
     if (g->instance && g->DestroyInstance)
@@ -202,35 +251,36 @@ void svp_gpu_destroy(SvpGpu *g)
     free(g);
 }
 
-static int build_pipeline(SvpGpu *g)
+static int make_pipe(SvpGpu *g, Pipe *p, const uint32_t *spv, size_t spv_bytes, int nbind, uint32_t push)
 {
-    VkShaderModuleCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = sizeof(svp_spv_copy), .pCode = svp_spv_copy };
-    if (g->CreateShaderModule(g->dev, &smi, NULL, &g->shader) != VK_SUCCESS) return -1;
-
-    VkDescriptorSetLayoutBinding b[2] = {
-        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
-        { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
-    };
-    VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b };
-    if (g->CreateDescriptorSetLayout(g->dev, &dli, NULL, &g->dsl) != VK_SUCCESS) return -1;
-
-    VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = 4 };
+    VkShaderModuleCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = spv_bytes, .pCode = spv };
+    if (g->CreateShaderModule(g->dev, &smi, NULL, &p->shader) != VK_SUCCESS) return -1;
+    VkDescriptorSetLayoutBinding b[4];
+    for (int i = 0; i < nbind; i++)
+        b[i] = (VkDescriptorSetLayoutBinding){ .binding = (uint32_t)i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                               .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
+    VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = (uint32_t)nbind, .pBindings = b };
+    if (g->CreateDescriptorSetLayout(g->dev, &dli, NULL, &p->dsl) != VK_SUCCESS) return -1;
+    VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = push };
     VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &g->dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
-    if (g->CreatePipelineLayout(g->dev, &pli, NULL, &g->pl) != VK_SUCCESS) return -1;
-
-    VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g->pl,
+        .setLayoutCount = 1, .pSetLayouts = &p->dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+    if (g->CreatePipelineLayout(g->dev, &pli, NULL, &p->layout) != VK_SUCCESS) return -1;
+    VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = p->layout,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                   .module = g->shader, .pName = "main" } };
-    if (g->CreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &ci, NULL, &g->pipe) != VK_SUCCESS) return -1;
+                   .module = p->shader, .pName = "main" } };
+    return g->CreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &ci, NULL, &p->pipe) == VK_SUCCESS ? 0 : -1;
+}
 
-    VkDescriptorPoolSize ps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2 };
-    VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps };
+static int build_pipelines(SvpGpu *g)
+{
+    if (make_pipe(g, &g->pipe_copy,  svp_spv_copy,    sizeof(svp_spv_copy),    2, 4)  < 0) return -1;
+    if (make_pipe(g, &g->pipe_pyr,   svp_spv_pyramid, sizeof(svp_spv_pyramid), 2, 44) < 0) return -1;
+    if (make_pipe(g, &g->pipe_match, svp_spv_match,   sizeof(svp_spv_match),   4, 60) < 0) return -1;
+    if (make_pipe(g, &g->pipe_coarse, svp_spv_match_coarse, sizeof(svp_spv_match_coarse), 4, 60) < 0) return -1;
+
+    VkDescriptorPoolSize ps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = MAX_SETS * 4 };
+    VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = MAX_SETS, .poolSizeCount = 1, .pPoolSizes = &ps };
     if (g->CreateDescriptorPool(g->dev, &dpi, NULL, &g->dpool) != VK_SUCCESS) return -1;
-    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g->dpool,
-        .descriptorSetCount = 1, .pSetLayouts = &g->dsl };
-    if (g->AllocateDescriptorSets(g->dev, &dai, &g->dset) != VK_SUCCESS) return -1;
 
     VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g->qfam };
@@ -276,7 +326,9 @@ SvpGpu *svp_gpu_create(int device_index, int width, int height, SvpPixFmt fmt)
     if (load_instance_funcs(g) < 0) { ERR("instance function missing"); goto fail; }
 
     uint32_t nphys = 0;
-    if (g->EnumeratePhysicalDevices(g->instance, &nphys, NULL) != VK_SUCCESS || (uint32_t)device_index >= nphys) { ERR("no physical device %d (found %u)", device_index, nphys); goto fail; }
+    if (g->EnumeratePhysicalDevices(g->instance, &nphys, NULL) != VK_SUCCESS || (uint32_t)device_index >= nphys) {
+        ERR("no physical device %d (found %u)", device_index, nphys); goto fail;
+    }
     VkPhysicalDevice *devs = calloc(nphys, sizeof(*devs));
     if (!devs) goto fail;
     uint32_t cnt = nphys;
@@ -296,10 +348,13 @@ SvpGpu *svp_gpu_create(int device_index, int width, int height, SvpPixFmt fmt)
             if (best < 0 || !(qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) best = (int)i;
             if (!(qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) break;
         }
+    if (best >= 0) g->ts_valid_bits = qp[best].timestampValidBits;
     free(qp);
     if (best < 0) { ERR("no compute queue family"); goto fail; }
     g->qfam = (uint32_t)best;
     g->GetPhysicalDeviceMemoryProperties(g->phys, &g->memprops);
+    VkPhysicalDeviceProperties props;
+    g->GetPhysicalDeviceProperties(g->phys, &props);
 
     float prio = 0.5f;   /* below the renderer's queue: the filter must not starve mpv */
     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g->qfam,
@@ -310,9 +365,23 @@ SvpGpu *svp_gpu_create(int device_index, int width, int height, SvpPixFmt fmt)
     if (load_device_funcs(g) < 0) { ERR("device function missing"); goto fail; }
     g->GetDeviceQueue(g->dev, g->qfam, 0, &g->queue);
 
-    for (int i = 0; i < SVP_GPU_SLOTS; i++)
-        if (make_slot(g, &g->slots[i]) < 0) { ERR("cannot allocate frame slot %d (%zu bytes)", i, g->frame_bytes); goto fail; }
-    if (build_pipeline(g) < 0) { ERR("cannot build the compute pipeline"); goto fail; }
+    for (int i = 0; i < SVP_GPU_SLOTS; i++) {
+        if (make_buffer(g, &g->slots[i], g->frame_bytes) < 0) { ERR("cannot allocate frame slot %d (%zu bytes)", i, g->frame_bytes); goto fail; }
+        if (make_buffer(g, &g->pyr[i], g->pyr_bytes) < 0) { ERR("cannot allocate pyramid %d", i); goto fail; }
+    }
+    for (int d = 0; d < 2; d++)
+        for (int l = 0; l < SVP_MAX_LEVELS; l++) {
+            size_t n = (size_t)svp_grid_dim(g->width, l) * svp_grid_dim(g->height, l);
+            if (make_buffer(g, &g->vec[d][l], n * 8) < 0) { ERR("cannot allocate vector field"); goto fail; }
+        }
+    if (build_pipelines(g) < 0) { ERR("cannot build the compute pipelines"); goto fail; }
+    if (g->ts_valid_bits && props.limits.timestampPeriod > 0) {      /* optional: timing is a diagnostic only */
+        VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_STAMPS };
+        if (g->CreateQueryPool(g->dev, &qi, NULL, &g->qpool) == VK_SUCCESS)
+            g->ts_period = props.limits.timestampPeriod;
+        else
+            g->qpool = VK_NULL_HANDLE;
+    }
     return g;
 
 fail:
@@ -320,7 +389,7 @@ fail:
     return NULL;
 }
 
-static void sync_range(SvpGpu *g, Slot *s, int invalidate)
+static void sync_range(SvpGpu *g, Buf *s, int invalidate)
 {
     if (s->coherent)
         return;
@@ -338,12 +407,13 @@ int svp_gpu_upload(SvpGpu *g, int slot, const uint8_t *const planes[3], const in
 {
     if (check_slot(g, slot) < 0)
         return -1;
-    Slot *s = &g->slots[slot];
+    Buf *s = &g->slots[slot];
     for (int p = 0; p < g->nplanes; p++)
         for (int r = 0; r < g->plane_rows[p]; r++)
             memcpy(s->map + g->plane_off[p] + (size_t)r * g->plane_pitch[p],
                    planes[p] + (size_t)r * strides[p], g->plane_wbytes[p]);
     sync_range(g, s, 0);
+    g->pyr_levels[slot] = 0;                 /* the pyramid of this slot is stale */
     return 0;
 }
 
@@ -351,7 +421,7 @@ int svp_gpu_download(SvpGpu *g, int slot, uint8_t *const planes[3], const int st
 {
     if (check_slot(g, slot) < 0)
         return -1;
-    Slot *s = &g->slots[slot];
+    Buf *s = &g->slots[slot];
     sync_range(g, s, 1);
     for (int p = 0; p < g->nplanes; p++)
         for (int r = 0; r < g->plane_rows[p]; r++)
@@ -367,36 +437,182 @@ static int fail_result(SvpGpu *g, VkResult r)
     return -1;
 }
 
-int svp_gpu_passthrough(SvpGpu *g, int in_slot, int out_slot)
-{
-    if (check_slot(g, in_slot) < 0 || check_slot(g, out_slot) < 0)
-        return -1;
-    VkDescriptorBufferInfo bi[2] = {
-        { .buffer = g->slots[in_slot].buf,  .offset = 0, .range = g->frame_bytes },
-        { .buffer = g->slots[out_slot].buf, .offset = 0, .range = g->frame_bytes },
-    };
-    VkWriteDescriptorSet w[2] = {
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->dset, .dstBinding = 0, .descriptorCount = 1,
-          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0] },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->dset, .dstBinding = 1, .descriptorCount = 1,
-          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1] },
-    };
-    g->UpdateDescriptorSets(g->dev, 2, w, 0, NULL);
+/* One recorded submission: descriptor sets are allocated per recording and the pool is reset before the next. */
+typedef struct { SvpGpu *g; int nsets; int nstamps; const char *names[MAX_STAMPS]; } Rec;
 
-    uint32_t words = (uint32_t)(g->frame_bytes / 4);
+static int rec_begin(SvpGpu *g, Rec *rc)
+{
     VkResult r;
+    rc->g = g; rc->nsets = 0; rc->nstamps = 0;
+    if ((r = g->ResetDescriptorPool(g->dev, g->dpool, 0)) != VK_SUCCESS) return fail_result(g, r);
     VkCommandBufferBeginInfo bgi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     if ((r = g->ResetCommandBuffer(g->cmd, 0)) != VK_SUCCESS) return fail_result(g, r);
     if ((r = g->BeginCommandBuffer(g->cmd, &bgi)) != VK_SUCCESS) return fail_result(g, r);
-    g->CmdBindPipeline(g->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipe);
-    g->CmdBindDescriptorSets(g->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->pl, 0, 1, &g->dset, 0, NULL);
-    g->CmdPushConstants(g->cmd, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &words);
-    g->CmdDispatch(g->cmd, (words + 255) / 256, 1, 1);
-    if ((r = g->EndCommandBuffer(g->cmd)) != VK_SUCCESS) return fail_result(g, r);
+    if (g->qpool) g->CmdResetQueryPool(g->cmd, g->qpool, 0, MAX_STAMPS);
+    return 0;
+}
 
+/* Bind `nbuf` buffers (<= 4), push constants, dispatch. */
+static int rec_dispatch(Rec *rc, Pipe *p, const VkBuffer *bufs, int nbuf, const void *push, uint32_t push_size,
+                        uint32_t gx, uint32_t gy)
+{
+    SvpGpu *g = rc->g;
+    if (rc->nsets >= MAX_SETS)
+        return -1;
+    VkDescriptorSet set;
+    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g->dpool,
+        .descriptorSetCount = 1, .pSetLayouts = &p->dsl };
+    VkResult r = g->AllocateDescriptorSets(g->dev, &dai, &set);
+    if (r != VK_SUCCESS) return fail_result(g, r);
+    rc->nsets++;
+    VkDescriptorBufferInfo bi[4];
+    VkWriteDescriptorSet w[4];
+    for (int i = 0; i < nbuf; i++) {
+        bi[i] = (VkDescriptorBufferInfo){ .buffer = bufs[i], .offset = 0, .range = VK_WHOLE_SIZE };
+        w[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = (uint32_t)i,
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[i] };
+    }
+    g->UpdateDescriptorSets(g->dev, (uint32_t)nbuf, w, 0, NULL);
+    g->CmdBindPipeline(g->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    g->CmdBindDescriptorSets(g->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &set, 0, NULL);
+    g->CmdPushConstants(g->cmd, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
+    g->CmdDispatch(g->cmd, gx, gy, 1);
+    return 0;
+}
+
+/* GPU timestamp after everything recorded so far; the stage is named after what ended there. */
+static void rec_stamp(Rec *rc, const char *name)
+{
+    if (!rc->g->qpool || rc->nstamps >= MAX_STAMPS)
+        return;
+    rc->g->CmdWriteTimestamp(rc->g->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, rc->g->qpool, (uint32_t)rc->nstamps);
+    rc->names[rc->nstamps++] = name;
+}
+
+static void rec_barrier(Rec *rc)
+{
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+    rc->g->CmdPipelineBarrier(rc->g->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+static int rec_submit(Rec *rc)
+{
+    SvpGpu *g = rc->g;
+    VkResult r;
+    if ((r = g->EndCommandBuffer(g->cmd)) != VK_SUCCESS) return fail_result(g, r);
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g->cmd };
     if ((r = g->ResetFences(g->dev, 1, &g->fence)) != VK_SUCCESS) return fail_result(g, r);
     if ((r = g->QueueSubmit(g->queue, 1, &si, g->fence)) != VK_SUCCESS) return fail_result(g, r);
     if ((r = g->WaitForFences(g->dev, 1, &g->fence, VK_TRUE, 5ull * 1000000000ull)) != VK_SUCCESS) return fail_result(g, r);
+    g->nstamps = 0;
+    if (g->qpool && rc->nstamps > 1) {
+        uint64_t t[MAX_STAMPS];
+        if (g->GetQueryPoolResults(g->dev, g->qpool, 0, (uint32_t)rc->nstamps, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            uint64_t mask = g->ts_valid_bits >= 64 ? ~0ull : ((1ull << g->ts_valid_bits) - 1);
+            for (int i = 1; i < rc->nstamps; i++) {
+                g->stamp_name[g->nstamps] = rc->names[i];
+                g->stamp_ms[g->nstamps++] = (float)(((t[i] - t[i - 1]) & mask) * (double)g->ts_period / 1e6);
+            }
+        }
+    }
+    return 0;
+}
+
+int svp_gpu_timings(const SvpGpu *g, const char **names, float *ms, int max)
+{
+    int n = g->nstamps < max ? g->nstamps : max;
+    for (int i = 0; i < n; i++) { names[i] = g->stamp_name[i]; ms[i] = g->stamp_ms[i]; }
+    return n;
+}
+
+int svp_gpu_passthrough(SvpGpu *g, int in_slot, int out_slot)
+{
+    if (check_slot(g, in_slot) < 0 || check_slot(g, out_slot) < 0)
+        return -1;
+    Rec rc;
+    VkBuffer bufs[2] = { g->slots[in_slot].buf, g->slots[out_slot].buf };
+    uint32_t words = (uint32_t)(g->frame_bytes / 4);
+    if (rec_begin(g, &rc) < 0) return -1;
+    if (rec_dispatch(&rc, &g->pipe_copy, bufs, 2, &words, 4, (words + 255) / 256, 1) < 0) return -1;
+    return rec_submit(&rc);
+}
+
+/* ---- motion analysis ---- */
+
+typedef struct { int mode, srcW, srcH, srcOff, srcPitch, bps, shift, dstW, dstH, dstOff, dstPitch; } PyrPush;
+typedef struct { int w, h, bw, bh, B, pbw, pbh, pB, srcOff, srcPitch, refOff, refPitch, coarsest, finest, R; } MatchPush;
+
+static int record_pyramid(SvpGpu *g, Rec *rc, int slot, int nl)
+{
+    Buf *p = &g->pyr[slot];
+    PyrPush pp = { .mode = 0, .srcW = g->width, .srcH = g->height, .srcOff = (int)g->plane_off[0], .srcPitch = (int)g->plane_pitch[0],
+                   .bps = g->bps, .shift = g->shift, .dstW = g->lw[0], .dstH = g->lh[0], .dstOff = (int)g->pyr_off[0], .dstPitch = (int)g->pyr_pitch[0] };
+    VkBuffer b0[2] = { g->slots[slot].buf, p->buf };
+    if (rec_dispatch(rc, &g->pipe_pyr, b0, 2, &pp, sizeof(pp), ((uint32_t)pp.dstPitch / 4 + 7) / 8, ((uint32_t)pp.dstH + 7) / 8) < 0) return -1;
+    for (int l = 1; l < nl; l++) {
+        rec_barrier(rc);
+        PyrPush d = { .mode = 1, .srcW = g->lw[l - 1], .srcH = g->lh[l - 1], .srcOff = (int)g->pyr_off[l - 1], .srcPitch = (int)g->pyr_pitch[l - 1],
+                      .bps = 1, .shift = 0, .dstW = g->lw[l], .dstH = g->lh[l], .dstOff = (int)g->pyr_off[l], .dstPitch = (int)g->pyr_pitch[l] };
+        VkBuffer b[2] = { p->buf, p->buf };
+        if (rec_dispatch(rc, &g->pipe_pyr, b, 2, &d, sizeof(d), ((uint32_t)d.dstPitch / 4 + 7) / 8, ((uint32_t)d.dstH + 7) / 8) < 0) return -1;
+    }
+    return 0;
+}
+
+int svp_gpu_analyse(SvpGpu *g, int prev_slot, int cur_slot, int quality)
+{
+    if (check_slot(g, prev_slot) < 0 || check_slot(g, cur_slot) < 0 || prev_slot == cur_slot)
+        return -1;
+    int nl = svp_pyr_levels(g->width, g->height, quality);
+    Rec rc;
+    if (rec_begin(g, &rc) < 0) return -1;
+    rec_stamp(&rc, "start");
+
+    int slots[2] = { prev_slot, cur_slot }, built = 0;
+    for (int i = 0; i < 2; i++)
+        if (g->pyr_levels[slots[i]] != nl) {
+            if (record_pyramid(g, &rc, slots[i], nl) < 0) return -1;
+            built = 1;
+        }
+    if (built) rec_barrier(&rc);
+    rec_stamp(&rc, "pyramid");
+
+    for (int dir = 0; dir < 2; dir++) {
+        int src = dir == 0 ? prev_slot : cur_slot, ref = dir == 0 ? cur_slot : prev_slot;
+        for (int l = nl - 1; l >= 0; l--) {
+            int B = svp_block_size(l), bw = svp_grid_dim(g->width, l), bh = svp_grid_dim(g->height, l);
+            MatchPush mp = { .w = g->lw[l], .h = g->lh[l], .bw = bw, .bh = bh, .B = B,
+                .pbw = l < nl - 1 ? svp_grid_dim(g->width, l + 1) : 1, .pbh = l < nl - 1 ? svp_grid_dim(g->height, l + 1) : 1,
+                .pB = svp_block_size(l + 1), .srcOff = (int)g->pyr_off[l], .srcPitch = (int)g->pyr_pitch[l],
+                .refOff = (int)g->pyr_off[l], .refPitch = (int)g->pyr_pitch[l],
+                .coarsest = l == nl - 1, .finest = l == 0, .R = SVP_SEARCH_R };
+            VkBuffer bufs[4] = { g->pyr[src].buf, g->pyr[ref].buf, g->vec[dir][l < nl - 1 ? l + 1 : l].buf, g->vec[dir][l].buf };
+            int coarsest = l == nl - 1;     /* coarsest level: one 64-thread workgroup per block */
+            if (rec_dispatch(&rc, coarsest ? &g->pipe_coarse : &g->pipe_match, bufs, 4, &mp, sizeof(mp),
+                             coarsest ? (uint32_t)(bw * bh) : ((uint32_t)(bw * bh) + 63) / 64, 1) < 0) return -1;
+            rec_barrier(&rc);
+            static const char *const fwd[SVP_MAX_LEVELS] = { "fwd L0 (8x8)", "fwd L1", "fwd L2", "fwd L3" };
+            static const char *const bwd[SVP_MAX_LEVELS] = { "bwd L0 (8x8)", "bwd L1", "bwd L2", "bwd L3" };
+            rec_stamp(&rc, dir == 0 ? fwd[l] : bwd[l]);
+        }
+    }
+    if (rec_submit(&rc) < 0) return -1;
+    g->pyr_levels[prev_slot] = g->pyr_levels[cur_slot] = nl;
+    return 0;
+}
+
+int svp_gpu_read_vectors(SvpGpu *g, int dir, int16_t *vx, int16_t *vy, int *blocks_w, int *blocks_h)
+{
+    if (!g || g->lost || dir < 0 || dir > 1)
+        return -1;
+    int bw = svp_grid_dim(g->width, 0), bh = svp_grid_dim(g->height, 0);
+    Buf *b = &g->vec[dir][0];
+    sync_range(g, b, 1);
+    const int32_t *v = (const int32_t *)b->map;
+    for (int i = 0; i < bw * bh; i++) { vx[i] = (int16_t)v[2 * i]; vy[i] = (int16_t)v[2 * i + 1]; }
+    if (blocks_w) *blocks_w = bw;
+    if (blocks_h) *blocks_h = bh;
     return 0;
 }
