@@ -1,0 +1,77 @@
+#version 450
+// mode 0: 3x3 vector median of a field (the vector with the smallest summed L1 distance to the other eight).
+// mode 1: per-block confidence in [0,1] = texture * match quality * forward/backward agreement.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly  buffer A  { uint d[]; } srcPyr;
+layout(std430, set = 0, binding = 1) readonly  buffer Rf { uint d[]; } refPyr;
+layout(std430, set = 0, binding = 2) readonly  buffer VI { ivec2 v[]; } vecIn;
+layout(std430, set = 0, binding = 3) writeonly buffer VO { ivec2 v[]; } outV;       // mode 1: .x holds the float bits
+layout(std430, set = 0, binding = 4) readonly  buffer OP { ivec2 v[]; } oppVec;
+layout(push_constant) uniform P {
+    int w, h, bw, bh;
+    int srcOff, srcPitch, refOff, refPitch;
+    int mode;
+} pc;
+
+uint rdA(int o) { return (srcPyr.d[uint(o) >> 2] >> ((uint(o) & 3u) * 8u)) & 0xFFu; }
+uint rdB(int o) { return (refPyr.d[uint(o) >> 2] >> ((uint(o) & 3u) * 8u)) & 0xFFu; }
+
+int refsample(int x, int y, ivec2 v)
+{
+    int ix = x + (v.x >> 2), iy = y + (v.y >> 2), fx = v.x & 3, fy = v.y & 3;
+    int x0 = clamp(ix, 0, pc.w - 1), y0 = clamp(iy, 0, pc.h - 1);
+    if (fx == 0 && fy == 0)
+        return int(rdB(pc.refOff + y0 * pc.refPitch + x0));
+    int x1 = clamp(ix + 1, 0, pc.w - 1), y1 = clamp(iy + 1, 0, pc.h - 1);
+    int p00 = int(rdB(pc.refOff + y0 * pc.refPitch + x0)), p10 = int(rdB(pc.refOff + y0 * pc.refPitch + x1));
+    int p01 = int(rdB(pc.refOff + y1 * pc.refPitch + x0)), p11 = int(rdB(pc.refOff + y1 * pc.refPitch + x1));
+    return ((4 - fx) * (4 - fy) * p00 + fx * (4 - fy) * p10 + (4 - fx) * fy * p01 + fx * fy * p11 + 8) >> 4;
+}
+
+const ivec2 NB[9] = ivec2[9](ivec2(0, 0), ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1), ivec2(-1, 0), ivec2(1, 0), ivec2(-1, 1), ivec2(0, 1), ivec2(1, 1));
+
+void main()
+{
+    int id = int(gl_GlobalInvocationID.x);
+    if (id >= pc.bw * pc.bh)
+        return;
+    int bx = id % pc.bw, by = id / pc.bw;
+
+    if (pc.mode == 0) {
+        ivec2 n[9];
+        for (int k = 0; k < 9; k++) {
+            ivec2 c = clamp(ivec2(bx, by) + NB[k], ivec2(0), ivec2(pc.bw - 1, pc.bh - 1));
+            n[k] = vecIn.v[c.y * pc.bw + c.x];
+        }
+        int best = 0, bestSum = 0x7fffffff;
+        for (int k = 0; k < 9; k++) {
+            int sum = 0;
+            for (int j = 0; j < 9; j++) sum += abs(n[k].x - n[j].x) + abs(n[k].y - n[j].y);
+            if (sum < bestSum) { bestSum = sum; best = k; }
+        }
+        outV.v[id] = n[best];
+        return;
+    }
+
+    ivec2 v = vecIn.v[id];
+    int x0 = bx * 8, y0 = by * 8;
+    int p[64], sum = 0, sad = 0;
+    for (int j = 0; j < 8; j++)
+        for (int i = 0; i < 8; i++) {
+            int x = min(x0 + i, pc.w - 1), y = min(y0 + j, pc.h - 1);
+            p[j * 8 + i] = int(rdA(pc.srcOff + y * pc.srcPitch + x));
+            sum += p[j * 8 + i];
+            sad += abs(p[j * 8 + i] - refsample(x, y, v));
+        }
+    int mean = sum / 64, dev = 0;
+    for (int k = 0; k < 64; k++) dev += abs(p[k] - mean);
+    float energy = float(dev) / 64.0, mad = float(sad) / 64.0;
+    float tex = clamp(energy / 6.0, 0.0, 1.0);
+    float q = clamp(1.0 - mad / max(1.5 * energy, 3.0), 0.0, 1.0);
+    vec2 t = vec2(float(x0 + 4), float(y0 + 4)) + vec2(v) * 0.25;
+    ivec2 tb = clamp(ivec2(floor(t / 8.0)), ivec2(0), ivec2(pc.bw - 1, pc.bh - 1));
+    ivec2 vb = oppVec.v[tb.y * pc.bw + tb.x];
+    float err = float(abs(v.x + vb.x) + abs(v.y + vb.y)) * 0.25;
+    float c = clamp(1.0 - err / 2.0, 0.0, 1.0);
+    outV.v[id] = ivec2(floatBitsToInt(tex * q * c), 0);
+}

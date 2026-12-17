@@ -19,6 +19,7 @@
 #include "svpflow_spv_pyramid.h"
 #include "svpflow_spv_match.h"
 #include "svpflow_spv_match_coarse.h"
+#include "svpflow_spv_clean.h"
 
 #define VK_FUNCS(X) \
     X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceQueueFamilyProperties) \
@@ -81,7 +82,10 @@ struct SvpGpu {
     int    lw[SVP_MAX_LEVELS], lh[SVP_MAX_LEVELS];
     size_t pyr_off[SVP_MAX_LEVELS], pyr_pitch[SVP_MAX_LEVELS], pyr_bytes;
 
-    Pipe pipe_copy, pipe_pyr, pipe_match, pipe_coarse;
+    Buf    vecc[2], conf[2];                 /* cleaned vectors (swapped into vec[dir][0]) and confidence, finest grid */
+    int    last_prev, last_cur;
+
+    Pipe pipe_copy, pipe_pyr, pipe_match, pipe_coarse, pipe_clean;
     VkDescriptorPool dpool;
     VkCommandPool    cpool;
     VkCommandBuffer  cmd;
@@ -238,10 +242,12 @@ void svp_gpu_destroy(SvpGpu *g)
         if (g->fence)  g->DestroyFence(g->dev, g->fence, NULL);
         if (g->cpool)  g->DestroyCommandPool(g->dev, g->cpool, NULL);
         if (g->dpool)  g->DestroyDescriptorPool(g->dev, g->dpool, NULL);
-        free_pipe(g, &g->pipe_copy); free_pipe(g, &g->pipe_pyr); free_pipe(g, &g->pipe_match); free_pipe(g, &g->pipe_coarse);
+        free_pipe(g, &g->pipe_copy); free_pipe(g, &g->pipe_pyr); free_pipe(g, &g->pipe_match); free_pipe(g, &g->pipe_coarse); free_pipe(g, &g->pipe_clean);
         for (int i = 0; i < SVP_GPU_SLOTS; i++) { free_buffer(g, &g->slots[i]); free_buffer(g, &g->pyr[i]); }
-        for (int d = 0; d < 2; d++)
+        for (int d = 0; d < 2; d++) {
             for (int l = 0; l < SVP_MAX_LEVELS; l++) free_buffer(g, &g->vec[d][l]);
+            free_buffer(g, &g->vecc[d]); free_buffer(g, &g->conf[d]);
+        }
         g->DestroyDevice(g->dev, NULL);
     }
     if (g->instance && g->DestroyInstance)
@@ -255,7 +261,7 @@ static int make_pipe(SvpGpu *g, Pipe *p, const uint32_t *spv, size_t spv_bytes, 
 {
     VkShaderModuleCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = spv_bytes, .pCode = spv };
     if (g->CreateShaderModule(g->dev, &smi, NULL, &p->shader) != VK_SUCCESS) return -1;
-    VkDescriptorSetLayoutBinding b[4];
+    VkDescriptorSetLayoutBinding b[5];
     for (int i = 0; i < nbind; i++)
         b[i] = (VkDescriptorSetLayoutBinding){ .binding = (uint32_t)i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                                .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
@@ -277,8 +283,9 @@ static int build_pipelines(SvpGpu *g)
     if (make_pipe(g, &g->pipe_pyr,   svp_spv_pyramid, sizeof(svp_spv_pyramid), 2, 44) < 0) return -1;
     if (make_pipe(g, &g->pipe_match, svp_spv_match,   sizeof(svp_spv_match),   4, 60) < 0) return -1;
     if (make_pipe(g, &g->pipe_coarse, svp_spv_match_coarse, sizeof(svp_spv_match_coarse), 4, 60) < 0) return -1;
+    if (make_pipe(g, &g->pipe_clean, svp_spv_clean, sizeof(svp_spv_clean), 5, 36) < 0) return -1;
 
-    VkDescriptorPoolSize ps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = MAX_SETS * 4 };
+    VkDescriptorPoolSize ps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = MAX_SETS * 5 };
     VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = MAX_SETS, .poolSizeCount = 1, .pPoolSizes = &ps };
     if (g->CreateDescriptorPool(g->dev, &dpi, NULL, &g->dpool) != VK_SUCCESS) return -1;
 
@@ -374,6 +381,10 @@ SvpGpu *svp_gpu_create(int device_index, int width, int height, SvpPixFmt fmt)
             size_t n = (size_t)svp_grid_dim(g->width, l) * svp_grid_dim(g->height, l);
             if (make_buffer(g, &g->vec[d][l], n * 8) < 0) { ERR("cannot allocate vector field"); goto fail; }
         }
+    for (int d = 0; d < 2; d++) {
+        size_t n = (size_t)svp_grid_dim(g->width, 0) * svp_grid_dim(g->height, 0);
+        if (make_buffer(g, &g->vecc[d], n * 8) < 0 || make_buffer(g, &g->conf[d], n * 8) < 0) { ERR("cannot allocate confidence buffers"); goto fail; }
+    }
     if (build_pipelines(g) < 0) { ERR("cannot build the compute pipelines"); goto fail; }
     if (g->ts_valid_bits && props.limits.timestampPeriod > 0) {      /* optional: timing is a diagnostic only */
         VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_STAMPS };
@@ -452,7 +463,7 @@ static int rec_begin(SvpGpu *g, Rec *rc)
     return 0;
 }
 
-/* Bind `nbuf` buffers (<= 4), push constants, dispatch. */
+/* Bind `nbuf` buffers (<= 5), push constants, dispatch. */
 static int rec_dispatch(Rec *rc, Pipe *p, const VkBuffer *bufs, int nbuf, const void *push, uint32_t push_size,
                         uint32_t gx, uint32_t gy)
 {
@@ -465,8 +476,8 @@ static int rec_dispatch(Rec *rc, Pipe *p, const VkBuffer *bufs, int nbuf, const 
     VkResult r = g->AllocateDescriptorSets(g->dev, &dai, &set);
     if (r != VK_SUCCESS) return fail_result(g, r);
     rc->nsets++;
-    VkDescriptorBufferInfo bi[4];
-    VkWriteDescriptorSet w[4];
+    VkDescriptorBufferInfo bi[5];
+    VkWriteDescriptorSet w[5];
     for (int i = 0; i < nbuf; i++) {
         bi[i] = (VkDescriptorBufferInfo){ .buffer = bufs[i], .offset = 0, .range = VK_WHOLE_SIZE };
         w[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = (uint32_t)i,
@@ -600,6 +611,7 @@ int svp_gpu_analyse(SvpGpu *g, int prev_slot, int cur_slot, int quality)
     }
     if (rec_submit(&rc) < 0) return -1;
     g->pyr_levels[prev_slot] = g->pyr_levels[cur_slot] = nl;
+    g->last_prev = prev_slot; g->last_cur = cur_slot;
     return 0;
 }
 
@@ -612,6 +624,52 @@ int svp_gpu_read_vectors(SvpGpu *g, int dir, int16_t *vx, int16_t *vy, int *bloc
     sync_range(g, b, 1);
     const int32_t *v = (const int32_t *)b->map;
     for (int i = 0; i < bw * bh; i++) { vx[i] = (int16_t)v[2 * i]; vy[i] = (int16_t)v[2 * i + 1]; }
+    if (blocks_w) *blocks_w = bw;
+    if (blocks_h) *blocks_h = bh;
+    return 0;
+}
+
+/* ---- cleanup and confidence ---- */
+
+typedef struct { int w, h, bw, bh, srcOff, srcPitch, refOff, refPitch, mode; } CleanPush;
+
+int svp_gpu_clean(SvpGpu *g)
+{
+    if (!g || g->lost || g->pyr_levels[g->last_prev] == 0 || g->pyr_levels[g->last_cur] == 0)
+        return -1;
+    int bw = svp_grid_dim(g->width, 0), bh = svp_grid_dim(g->height, 0);
+    uint32_t groups = ((uint32_t)(bw * bh) + 63) / 64;
+    Rec rc;
+    if (rec_begin(g, &rc) < 0) return -1;
+    CleanPush cp = { .w = g->lw[0], .h = g->lh[0], .bw = bw, .bh = bh, .srcOff = (int)g->pyr_off[0], .srcPitch = (int)g->pyr_pitch[0],
+                     .refOff = (int)g->pyr_off[0], .refPitch = (int)g->pyr_pitch[0], .mode = 0 };
+    for (int dir = 0; dir < 2; dir++) {                 /* pass 1: median, raw -> cleaned */
+        VkBuffer b[5] = { g->pyr[g->last_prev].buf, g->pyr[g->last_cur].buf, g->vec[dir][0].buf, g->vecc[dir].buf, g->vec[1 - dir][0].buf };
+        if (rec_dispatch(&rc, &g->pipe_clean, b, 5, &cp, sizeof(cp), groups, 1) < 0) return -1;
+    }
+    rec_barrier(&rc);
+    cp.mode = 1;
+    for (int dir = 0; dir < 2; dir++) {                 /* pass 2: confidence from the cleaned fields */
+        int src = dir == 0 ? g->last_prev : g->last_cur, ref = dir == 0 ? g->last_cur : g->last_prev;
+        VkBuffer b[5] = { g->pyr[src].buf, g->pyr[ref].buf, g->vecc[dir].buf, g->conf[dir].buf, g->vecc[1 - dir].buf };
+        if (rec_dispatch(&rc, &g->pipe_clean, b, 5, &cp, sizeof(cp), groups, 1) < 0) return -1;
+    }
+    if (rec_submit(&rc) < 0) return -1;
+    for (int dir = 0; dir < 2; dir++) {                 /* the cleaned field becomes the field */
+        Buf t = g->vec[dir][0]; g->vec[dir][0] = g->vecc[dir]; g->vecc[dir] = t;
+    }
+    return 0;
+}
+
+int svp_gpu_read_confidence(SvpGpu *g, int dir, float *conf, int *blocks_w, int *blocks_h)
+{
+    if (!g || g->lost || dir < 0 || dir > 1)
+        return -1;
+    int bw = svp_grid_dim(g->width, 0), bh = svp_grid_dim(g->height, 0);
+    Buf *b = &g->conf[dir];
+    sync_range(g, b, 1);
+    const int32_t *v = (const int32_t *)b->map;
+    for (int i = 0; i < bw * bh; i++) memcpy(&conf[i], &v[2 * i], sizeof(float));
     if (blocks_w) *blocks_w = bw;
     if (blocks_h) *blocks_h = bh;
     return 0;

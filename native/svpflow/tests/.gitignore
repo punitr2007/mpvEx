@@ -6,3 +6,4 @@ native/svpflow/tests/bench_transfer
 bench_transfer
 test_match
 bench_analyse
+test_clean

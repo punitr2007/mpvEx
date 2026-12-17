@@ -42,6 +42,13 @@ int svp_gpu_analyse(SvpGpu *g, int prev_slot, int cur_slot, int quality);
  * vx/vy must hold svp_grid_dim(w,0) * svp_grid_dim(h,0) entries. */
 int svp_gpu_read_vectors(SvpGpu *g, int dir, int16_t *vx, int16_t *vy, int *blocks_w, int *blocks_h);
 
+/* After svp_gpu_analyse(): replaces both fields (finest grid) by their 3x3 vector median and computes a per-block
+ * confidence in [0,1] for each direction from texture, matching error and forward/backward agreement. */
+int svp_gpu_clean(SvpGpu *g);
+
+/* dir 0 = forward, 1 = backward; finest grid like svp_gpu_read_vectors. */
+int svp_gpu_read_confidence(SvpGpu *g, int dir, float *conf, int *blocks_w, int *blocks_h);
+
 /* GPU time of each stage of the last svp_gpu_analyse(), in milliseconds. Returns the number of stages written
  * (0 when the device has no usable timestamps). `names` points to static strings. */
 int svp_gpu_timings(const SvpGpu *g, const char **names, float *ms, int max);

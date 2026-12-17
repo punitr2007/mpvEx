@@ -11,6 +11,9 @@ test_gpu_init: test_gpu_init.c ../src/svpflow_gpu.c ../src/svpflow_gpu.h
 test_match: test_match.c ../src/svpflow_gpu.c ../src/svpflow_ref.c ../src/svpflow_ref.h ../src/svpflow_gpu.h
 	$(CC) $(CFLAGS) -o $@ test_match.c ../src/svpflow_gpu.c ../src/svpflow_ref.c $(LDLIBS) -ldl
 
+test_clean: test_clean.c synth.h ../src/svpflow_gpu.c ../src/svpflow_gpu.h
+	$(CC) $(CFLAGS) -o $@ test_clean.c ../src/svpflow_gpu.c $(LDLIBS) -ldl
+
 # implicit layers (e.g. frame-generation layers installed on a dev machine) are not part of what is tested
 VKENV = VK_LOADER_LAYERS_DISABLE='~implicit~'
 
@@ -23,7 +26,7 @@ check-gpu-init: test_gpu_init
 	else echo "PASS: no leaks attributable to svpflow code (driver-internal allocations ignored)"; fi
 
 clean:
-	rm -f test_timing test_gpu_init test_match leak.log
+	rm -f test_timing test_gpu_init test_match test_clean leak.log
 
 bench_transfer: bench_transfer.c ../src/svpflow_gpu.c ../src/svpflow_gpu.h
 	$(CC) -std=c11 -O2 -o $@ bench_transfer.c ../src/svpflow_gpu.c $(LDLIBS) -ldl
@@ -33,3 +36,6 @@ check-match: test_match
 
 bench_analyse: bench_analyse.c synth.h ../src/svpflow_gpu.c ../src/svpflow_gpu.h
 	$(CC) -std=c11 -O2 -o $@ bench_analyse.c ../src/svpflow_gpu.c $(LDLIBS) -ldl
+
+check-clean: test_clean
+	ASAN_OPTIONS=detect_leaks=0 $(VKENV) ./test_clean
