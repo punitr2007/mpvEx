@@ -8,13 +8,13 @@ test_timing: test_timing.c ../src/svpflow_timing.c ../src/svpflow_timing.h
 test_gpu_init: test_gpu_init.c ../src/svpflow_gpu.c ../src/svpflow_gpu.h
 	$(CC) $(CFLAGS) -o $@ test_gpu_init.c ../src/svpflow_gpu.c $(LDLIBS) -ldl
 
-test_match: test_match.c ../src/svpflow_gpu.c ../src/svpflow_ref.c ../src/svpflow_ref.h ../src/svpflow_gpu.h
+test_match: test_match.c ../src/svpflow_gpu.c ../src/svpflow_ref.c ../src/svpflow_ref.h ../src/svpflow_gpu.h ../src/svpflow_spv_match.h ../src/svpflow_spv_match_coarse.h
 	$(CC) $(CFLAGS) -o $@ test_match.c ../src/svpflow_gpu.c ../src/svpflow_ref.c $(LDLIBS) -ldl
 
-test_clean: test_clean.c synth.h ../src/svpflow_gpu.c ../src/svpflow_gpu.h
+test_clean: test_clean.c synth.h ../src/svpflow_gpu.c ../src/svpflow_gpu.h ../src/svpflow_ref.h ../src/svpflow_spv_clean.h
 	$(CC) $(CFLAGS) -o $@ test_clean.c ../src/svpflow_gpu.c $(LDLIBS) -ldl
 
-test_synth: test_synth.c synth.h ../src/svpflow_gpu.c ../src/svpflow_gpu.h
+test_synth: test_synth.c synth.h ../src/svpflow_gpu.c ../src/svpflow_gpu.h ../src/svpflow_ref.h ../src/svpflow_spv_select.h ../src/svpflow_spv_synth.h
 	$(CC) $(CFLAGS) -o $@ test_synth.c ../src/svpflow_gpu.c $(LDLIBS) -ldl
 
 # implicit layers (e.g. frame-generation layers installed on a dev machine) are not part of what is tested

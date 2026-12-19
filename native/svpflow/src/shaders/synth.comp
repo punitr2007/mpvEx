@@ -31,7 +31,7 @@ vec4 cubicW(float f)
     float f2 = f * f, f3 = f2 * f;
     return vec4(-0.5 * f3 + f2 - 0.5 * f, 1.5 * f3 - 2.5 * f2 + 1.0, -1.5 * f3 + 2.0 * f2 + 0.5 * f, 0.5 * f3 - 0.5 * f2);
 }
-float bilinP(vec2 p, int c)
+float cubicP(vec2 p, int c)
 {
     ivec2 i = ivec2(floor(p)); vec2 f = p - vec2(i);
     if (f.x == 0.0 && f.y == 0.0)
@@ -45,7 +45,7 @@ float bilinP(vec2 p, int c)
     }
     return acc;
 }
-float bilinC(vec2 p, int c)
+float cubicC(vec2 p, int c)
 {
     ivec2 i = ivec2(floor(p)); vec2 f = p - vec2(i);
     if (f.x == 0.0 && f.y == 0.0)
@@ -60,6 +60,18 @@ float bilinC(vec2 p, int c)
     return acc;
 }
 
+// bilinear, used for chroma: half resolution, where the extra sharpness of the cubic kernel is not visible
+float linP(vec2 p, int c)
+{
+    ivec2 i = ivec2(floor(p)); vec2 f = p - vec2(i);
+    return mix(mix(sampleP(i.x, i.y, c), sampleP(i.x + 1, i.y, c), f.x), mix(sampleP(i.x, i.y + 1, c), sampleP(i.x + 1, i.y + 1, c), f.x), f.y);
+}
+float linC(vec2 p, int c)
+{
+    ivec2 i = ivec2(floor(p)); vec2 f = p - vec2(i);
+    return mix(mix(sampleC(i.x, i.y, c), sampleC(i.x + 1, i.y, c), f.x), mix(sampleC(i.x, i.y + 1, c), sampleC(i.x + 1, i.y + 1, c), f.x), f.y);
+}
+
 void main()
 {
     int es = pc.chan * pc.bps, ppw = 4 / es;
@@ -71,7 +83,7 @@ void main()
         int x = (wx * 4) / es + i;
         if (x >= pc.pw)
             break;
-        ivec2 gi = pc.plane == 0 ? ivec2(x >> 1, y >> 1) : ivec2(x, y);
+        ivec2 gi = pc.plane == 0 ? ivec2(x >> 2, y >> 2) : ivec2(x >> 1, y >> 1);     // 4x4 luma groups
         ivec4 S = sel.s[clamp(gi.y, 0, pc.gh - 1) * pc.gw + clamp(gi.x, 0, pc.gw - 1)];
         vec2 vd = vec2(S.xy) * (pc.plane == 0 ? 0.25 : 0.125);
         for (int c = 0; c < pc.chan; c++) {
@@ -79,7 +91,9 @@ void main()
             if (S.z != 0)
                 v = pc.t < 0.5 ? sampleP(x, y, c) : sampleC(x, y, c);       // occluded or static: the nearer source frame
             else
-                v = mix(bilinP(vec2(x, y) - pc.t * vd, c), bilinC(vec2(x, y) + (1.0 - pc.t) * vd, c), pc.t);
+                v = pc.plane == 0
+                  ? mix(cubicP(vec2(x, y) - pc.t * vd, c), cubicC(vec2(x, y) + (1.0 - pc.t) * vd, c), pc.t)
+                  : mix(linP(vec2(x, y) - pc.t * vd, c), linC(vec2(x, y) + (1.0 - pc.t) * vd, c), pc.t);
             uint q = uint(clamp(int(floor(v + 0.5)), 0, pc.maxv));
             packed |= q << uint((i * es + c * pc.bps) * 8);
         }

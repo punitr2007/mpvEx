@@ -12,6 +12,7 @@ layout(push_constant) uniform P {
     int pbw, pbh, pB;
     int srcOff, srcPitch, refOff, refPitch;
     int coarsest, finest, R;
+    int light;                 // 1: choose among the candidates only (no search, no sub-pixel)
 } pc;
 
 uint rdA(int o) { return (srcPyr.d[uint(o) >> 2] >> ((uint(o) & 3u) * 8u)) & 0xFFu; }

@@ -50,3 +50,26 @@ second. Task 8 adds roughly 48 synthesis passes per second. The plan's stretch t
 (`VK_QCOM_image_processing`, `textureBlockMatch` = 1.0 on this phone), scheduled after the pipeline
 works end to end. Other options if needed: compute the backward field only to level 1 (saves ~3.3 ms),
 cache the source block in registers, subsample SAD at coarse levels.
+
+## On-device pipeline and playback (2026-12-19)
+
+`bench_pipeline` runs the filter's per-source-frame work at 23.976 to 59.94 (upload, analyse, clean, 2.5 x synthesize +
+download), 1080p NV12, on the reference phone. Budget: 41.7 ms per source frame.
+
+| Version | analyse | clean | synth per frame | total per source frame |
+|---|---|---|---|---|
+| first on-device measurement | 27.9 | 13.2 | 9.9 | 69.8 |
+| confidence pass without per-thread arrays (10.5 to 1.2 ms GPU) | 28.5 | 4.4 | 9.9 | 61.5 |
+| medium: search to half resolution + light full-resolution pass | 17.0 | 4.1 | 10.4 | 50.1 |
+| selection on 4x4 groups, bilinear chroma warp | 16.1 | 3.5 | 6.4 | **38.3** |
+
+Results stay identical to the CPU reference (100% of blocks) and the quality gate holds; the only miss is the
+near-static zoom clip at 30 fps, where svpflow trails blend by 0.0023 SSIM (tolerance 0.002) while beating it on
+temporal consistency.
+
+Playback in the app (Ben10 episode, MPEG-TS, 23.976 fps): the filter activates and mpv reports 59.9 fps output, but
+about 28 frames per second are dropped, so the slow-device fallback turns it off after about 10 s. Control runs on the
+same phone: no motion smoothing 0 drops in 30 s; the app's CPU blend filter at 60 fps 10 drops in 30 s. Cause: the
+filter does its GPU work synchronously inside mpv's filter step (about 38 ms per source frame) and then emits 2-3 frames
+at once, already late. Next step: asynchronous pipelining (submit without waiting, emit the previous interval's frames
+while the GPU works on the next), then the image/sampler or QCOM block-match path for more headroom.
