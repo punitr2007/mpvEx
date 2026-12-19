@@ -95,3 +95,7 @@ playback, so in-app playback is the measurement that counts.
 
 Deployment note: builds made with `-Pandroid.injected.build.abi=arm64-v8a` are test-only and carry a lower version
 code; install them with `adb install -r -d -t`.
+
+Longer run, same settings: after 4 minutes of continuous playback, 13 dropped frames in total (one more than after the
+first minute), 59.94 fps, A-V +0.00001 s. Hottest thermal zone 65.8 C, Android thermal status 1 (light); no throttling
+effect on playback was seen.
