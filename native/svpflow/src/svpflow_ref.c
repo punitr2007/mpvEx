@@ -50,15 +50,18 @@ static const int NX[8] = { -1, 0, 1, -1, 1, -1, 0, 1 }, NY[8] = { -1, -1, -1, 0,
 
 void svp_ref_match(const uint8_t *prev, const uint8_t *cur, int w, int h, int quality, int16_t *vx, int16_t *vy)
 {
-    int nl = svp_pyr_levels(w, h, quality);
+    int nl = svp_pyr_levels(w, h, quality), fl = svp_finest_level(quality), last = svp_last_level(quality);
+    if (fl > nl - 1) fl = nl - 1;
+    if (last > fl) last = fl;
     Img sp[SVP_MAX_LEVELS], rp[SVP_MAX_LEVELS];
     sp[0] = (Img){ w, h, malloc((size_t)w * h) }; memcpy(sp[0].p, prev, (size_t)w * h);
     rp[0] = (Img){ w, h, malloc((size_t)w * h) }; memcpy(rp[0].p, cur, (size_t)w * h);
     for (int l = 1; l < nl; l++) { sp[l] = down(&sp[l - 1]); rp[l] = down(&rp[l - 1]); }
 
     V *parent = NULL; int pbw = 0, pbh = 0;
-    for (int l = nl - 1; l >= 0; l--) {
-        int B = svp_block_size(l), bw = svp_grid_dim(w, l), bh = svp_grid_dim(h, l);
+    for (int l = nl - 1; l >= last; l--) {
+        int light = l < fl;                 /* the light pass below the finest searched level */
+        int B = svp_block_size_at(l, fl), bw = svp_grid_dim_b(w, l, B), bh = svp_grid_dim_b(h, l, B);
         V *field = malloc((size_t)bw * bh * sizeof(V));
         for (int by = 0; by < bh; by++)
             for (int bx = 0; bx < bw; bx++) {
@@ -74,7 +77,7 @@ void svp_ref_match(const uint8_t *prev, const uint8_t *cur, int w, int h, int qu
                             if (c < bestc) { bestc = c; best = v; }
                         }
                 } else {
-                    int pB = svp_block_size(l + 1);
+                    int pB = svp_block_size_at(l + 1, fl);
                     int px = (x0 + B / 2) >> 1, py = (y0 + B / 2) >> 1;
                     int pbx = px / pB < pbw - 1 ? px / pB : pbw - 1, pby = py / pB < pbh - 1 ? py / pB : pbh - 1;
                     int dxq = (px % pB) < pB / 2 ? -1 : 1, dyq = (py % pB) < pB / 2 ? -1 : 1;
@@ -87,7 +90,7 @@ void svp_ref_match(const uint8_t *prev, const uint8_t *cur, int w, int h, int qu
                         int c = cost(&sp[l], &rp[l], B, x0, y0, cand[i], pref);
                         if (c < bestc) { bestc = c; best = cand[i]; }
                     }
-                    for (int it = 0; it < 4; it++) {
+                    for (int it = 0; it < 4 && !light; it++) {
                         V c0 = best; int cb = bestc;
                         for (int n = 0; n < 8; n++) {
                             V v = { best.x + NX[n] * 4, best.y + NY[n] * 4 };
@@ -97,7 +100,7 @@ void svp_ref_match(const uint8_t *prev, const uint8_t *cur, int w, int h, int qu
                         if (cb < bestc) { best = c0; bestc = cb; } else break;
                     }
                 }
-                if (l == 0) {                       /* half-pixel refinement at the finest level */
+                if (l == fl) {                      /* half- then quarter-pixel refinement at the finest matched level */
                     V c0 = best; int cb = bestc;
                     for (int n = 0; n < 8; n++) {
                         V v = { best.x + NX[n] * 2, best.y + NY[n] * 2 };
@@ -116,7 +119,15 @@ void svp_ref_match(const uint8_t *prev, const uint8_t *cur, int w, int h, int qu
             }
         free(parent); parent = field; pbw = bw; pbh = bh;
     }
-    for (int i = 0; i < pbw * pbh; i++) { vx[i] = (int16_t)parent[i].x; vy[i] = (int16_t)parent[i].y; }
+    /* expand the finest matched field to the full-resolution 8x8 grid (identity when fl == 0) */
+    int ow = svp_grid_dim(w, 0), oh = svp_grid_dim(h, 0), scale = 1 << last;
+    for (int by = 0; by < oh; by++)
+        for (int bx = 0; bx < ow; bx++) {
+            int px = (bx * 8 + 4) >> last, py = (by * 8 + 4) >> last;
+            int qx = px / 8 < pbw - 1 ? px / 8 : pbw - 1, qy = py / 8 < pbh - 1 ? py / 8 : pbh - 1;
+            V v = parent[qy * pbw + qx];
+            vx[by * ow + bx] = (int16_t)(v.x * scale); vy[by * ow + bx] = (int16_t)(v.y * scale);
+        }
     free(parent);
     for (int l = 0; l < nl; l++) { free(sp[l].p); free(rp[l].p); }
 }

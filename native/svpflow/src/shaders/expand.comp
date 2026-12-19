@@ -1,0 +1,17 @@
+#version 450
+// Expands a field matched at a coarser level to the full-resolution 8x8 grid (mirrors the end of svp_ref_match).
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly  buffer VI { ivec2 v[]; } vecIn;
+layout(std430, set = 0, binding = 1) writeonly buffer VO { ivec2 v[]; } vecOut;
+layout(push_constant) uniform P { int bw, bh, pbw, pbh, fl; } pc;
+
+void main()
+{
+    int id = int(gl_GlobalInvocationID.x);
+    if (id >= pc.bw * pc.bh)
+        return;
+    int bx = id % pc.bw, by = id / pc.bw;
+    int px = (bx * 8 + 4) >> pc.fl, py = (by * 8 + 4) >> pc.fl;
+    int qx = min(px / 8, pc.pbw - 1), qy = min(py / 8, pc.pbh - 1);
+    vecOut.v[id] = vecIn.v[qy * pc.pbw + qx] * (1 << pc.fl);
+}

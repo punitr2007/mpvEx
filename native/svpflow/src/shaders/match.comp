@@ -11,6 +11,7 @@ layout(push_constant) uniform P {
     int pbw, pbh, pB;          // parent grid and block size
     int srcOff, srcPitch, refOff, refPitch;
     int coarsest, finest, R;
+    int light;                 // 1: choose among the candidates only (no search, no sub-pixel)
 } pc;
 
 uint rdA(int o) { return (srcPyr.d[uint(o) >> 2] >> ((uint(o) & 3u) * 8u)) & 0xFFu; }
@@ -76,7 +77,7 @@ void main()
             int c = cost(x0, y0, cand[i], pref, bestc);
             if (c < bestc) { bestc = c; best = cand[i]; }
         }
-        for (int it = 0; it < 4; it++) {
+        for (int it = 0; it < 4 && pc.light == 0; it++) {
             ivec2 c0 = best; int cb = bestc;
             for (int n = 0; n < 8; n++) {
                 ivec2 v = best + NB[n] * 4;

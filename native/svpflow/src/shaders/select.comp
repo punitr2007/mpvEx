@@ -1,12 +1,12 @@
 #version 450
-// Per 2x2 luma group: choose the motion vector for the frame at time t.
+// Per 4x4 luma group: choose the motion vector for the frame at time t.
 // Candidates: forward vector, negated backward vector, zero. The best is the one under which the two warped source
 // samples agree. A group where none agrees is marked occluded; still blocks are marked static.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, set = 0, binding = 0) readonly  buffer PB { uint d[]; } prevB;
 layout(std430, set = 0, binding = 1) readonly  buffer CB { uint d[]; } curB;
 layout(std430, set = 0, binding = 2) readonly  buffer PR { ivec4 p[]; } params;   // per block: [fx,fy,bx,by], [conf_f bits, conf_b bits, still, 0]
-layout(std430, set = 0, binding = 3) writeonly buffer SL { ivec4 s[]; } sel;      // per 2x2 group: [vx, vy, flag, 0]; flag 0 warp, 1 occluded, 2 static
+layout(std430, set = 0, binding = 3) writeonly buffer SL { ivec4 s[]; } sel;      // per 4x4 group: [vx, vy, flag, 0]; flag 0 warp, 1 occluded, 2 static
 layout(push_constant) uniform P {
     int w, h, gw, gh, bw, bh;
     float t;
@@ -49,14 +49,14 @@ int blockOf(vec2 p)
     return b.y * pc.bw + b.x;
 }
 
-// summed |prev(p - t v) - cur(p + (1-t) v)| over the four pixels of the group
+// summed |prev(p - t v) - cur(p + (1-t) v)| over the four central pixels of the 4x4 group
 float err(ivec2 g, ivec2 vq)
 {
     vec2 v = vec2(vq) * 0.25;
     float e = 0.0;
     for (int j = 0; j < 2; j++)
         for (int i = 0; i < 2; i++) {
-            vec2 p = vec2(g * 2 + ivec2(i, j));
+            vec2 p = vec2(g * 4 + ivec2(i + 1, j + 1));
             e += abs(bilinPrev(p - pc.t * v) - bilinCur(p + (1.0 - pc.t) * v));
         }
     return e;
@@ -67,7 +67,7 @@ void main()
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
     if (g.x >= pc.gw || g.y >= pc.gh)
         return;
-    vec2 P = vec2(g * 2) + vec2(0.5);
+    vec2 P = vec2(g * 4) + vec2(1.5);
     int blk = blockOf(P);
 
     ivec4 stillRow = params.p[blk * 2 + 1];
