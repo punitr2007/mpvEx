@@ -53,7 +53,10 @@ Reference device: Snapdragon 8s Gen 3 (Adreno 735). Details in `native/svpflow/B
   matcher (`VK_QCOM_image_processing`) is present and is the next optimisation.
 - Quality gate (`tools/frc-eval/gate.py`): beats nearest-frame and blend on translation, rotation, occlusion,
   anime-style flat shapes, cuts, static logos and fades; ties blend within tolerance on the near-static zoom clip.
-- On-device end-to-end playback results are **not recorded yet** (see "Status").
+- On-device playback (iQOO Neo 10R, 1080p 23.976 fps MPEG-TS, asynchronous filter): steady 59.94 fps, 12 dropped
+  frames during the first minute (startup) and 13 after 4 minutes, A-V offset +0.00001 s, 65.8 °C. The earlier
+  synchronous filter dropped 157 frames in 10 s and was replaced.
+- Offline rendering (see below): desktop RTX 3050 about 1.9x real time; Xiaomi Mi A2 (Adreno 512) 0.0715x real time.
 
 ## Build and test
 
@@ -69,6 +72,19 @@ native/build/verify-license.sh <libdir> <mpv-build-dir>
 native/build/repack-aar.sh arm64        # writes app/libs/mpv-android-lib-svp.aar, picked up automatically by Gradle
 ```
 
+## Offline rendering (transcode once, play anywhere)
+
+`tools/svpflow-render/` renders a file to a new file with the interpolated frames baked in, so any player can show it
+without real-time work.
+
+- `build-render-ffmpeg.sh` + `render.sh` (desktop): svpflow on the GPU, piped into the system ffmpeg for `hevc_nvenc`;
+  audio, subtitles and chapters are copied. A 23.5 minute 1080p episode renders in about 12 minutes on an RTX 3050.
+- `build-android-ffmpeg.sh` + `render-phone.sh` (phone, adb shell or Termux): one arm64 ffmpeg with svpflow and the
+  MediaCodec hardware encoder; progress, fps and ETA appear in a notification and in `<output>.status`.
+- `rife-phone.sh` (phone): chunked RIFE interpolation with resume and progress. The pipeline works; RIFE itself does not
+  yet produce correct frames on GPUs without fp16 storage. Findings and patches are in
+  [tools/svpflow-render/RIFE-ON-PHONE.md](../tools/svpflow-render/RIFE-ON-PHONE.md).
+
 ## Licence
 
 The shipped native libraries contain no GPL components: FFmpeg is LGPL-3.0-or-later (`--enable-version3` is required by
@@ -81,9 +97,11 @@ no SVP code, binaries or assets (SVP's behaviour was documented from observation
 Done and tested: timing core, filter, GPU engine (matching, cleanup, synthesis), reproducible LGPL build, quality gate,
 app-side rate selection and fallback.
 
-Still to do (needs a connected phone): record on-device playback results (speed, dropped frames, A/V sync, seeking,
-frame-step, variable frame rate, power and temperature), tune the scene-cut threshold on real footage, and optionally
-move block matching to the Qualcomm hardware path.
+Also done: on-device playback with the asynchronous filter (numbers above), offline rendering on desktop and phone.
+
+Still to do: on-device checks of seeking, frame-step, variable frame rate and longer thermal runs; tune the scene-cut
+threshold on real footage; a faster warp for older GPUs (bilinear or texture sampling, about 160 ms per frame on an
+Adreno 512); optionally move block matching to the Qualcomm hardware path; fix RIFE's fp32 path for phone rendering.
 
 Design and plan: `docs/superpowers/specs/2026-12-17-svp-style-frc-design.md`,
 `docs/superpowers/plans/2026-12-17-svp-style-frc.md`.

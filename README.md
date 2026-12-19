@@ -181,6 +181,10 @@ mpv's `mediacodec-copy` decoder path. Engine, tests, benchmarks, build scripts a
 branch; see [docs/svpflow.md](docs/svpflow.md) for how it works, how to build and test it, measured numbers and what
 is still open. The app settings screen that exposes it is on the `wip/motion-integration` branch.
 
+The same filter can also render a video once to a new 60 fps file that any player can play (desktop with NVENC, or on
+the phone itself with the hardware encoder and a progress notification): see `tools/svpflow-render/` and the
+"Offline rendering" section of [docs/svpflow.md](docs/svpflow.md).
+
 ## Native libraries and licence
 
 mpvEx ships its own build of libmpv and FFmpeg that contains an extra video filter, `svpflow`
