@@ -17,9 +17,9 @@ mkdir -p "$BUILD" && cd "$BUILD"
   --extra-ldflags="-Wl,-z,max-page-size=16384" \
   --disable-everything --disable-doc --disable-ffplay --disable-ffprobe --disable-autodetect \
   --enable-static --disable-shared --enable-zlib --enable-ffmpeg --enable-jni --enable-mediacodec \
-  --enable-decoder=hevc,h264,aac --enable-parser=hevc,h264,aac \
-  --enable-demuxer=matroska,mov,mpegts --enable-muxer=matroska,mp4,nut,null \
-  --enable-encoder=hevc_mediacodec,h264_mediacodec,rawvideo,wrapped_avframe \
+  --enable-decoder=hevc,h264,aac,png --enable-parser=hevc,h264,aac,png \
+  --enable-demuxer=matroska,mov,mpegts,image2,concat --enable-muxer=matroska,mp4,nut,null,image2 \
+  --enable-encoder=hevc_mediacodec,h264_mediacodec,rawvideo,wrapped_avframe,png \
   --enable-bsf=extract_extradata,hevc_metadata,h264_metadata,h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc \
   --enable-filter=svpflow,format,scale,null,fps --enable-protocol=file,pipe
 make -j"$JOBS" >/dev/null && make install >/dev/null
