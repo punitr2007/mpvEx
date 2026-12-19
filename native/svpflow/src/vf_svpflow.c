@@ -2,8 +2,12 @@
  * mpvEx frame-rate-conversion filter ("svpflow").
  *
  * Emits frames at a fixed output rate. Timing comes from the pure-C state
- * machine in svpflow_timing.c; svp_synthesize() decides what each output tick
+ * machine in svpflow_timing.c; tick_frame() decides what each output tick
  * shows: a source frame, or a frame synthesized by the Vulkan engine (svpflow_gpu.c).
+ *
+ * Pipelined: when source frame N arrives, the frames of interval [N-2, N-1] (synthesized on the GPU while N was
+ * being decoded) are emitted, then the GPU work for [N-1, N] is submitted without waiting. This adds one source
+ * frame of latency but keeps the GPU work off mpv's filter step; timestamps are unchanged.
  *
  * Pass-through (frames unchanged) when the input rate is unknown or already at
  * or above the requested rate, or when the GPU engine cannot start. If the GPU
@@ -41,7 +45,12 @@ typedef struct SvpFlowContext {
     SvpGpu    *gpu;
     int        gpu_failed;     /* engine lost mid-stream: interpolated ticks show the nearer frame */
     int        cur_slot;       /* GPU slot holding the most recent source frame; the other holds prev */
-    int        cut;            /* the current interval is a scene cut */
+    /* the interval being synthesized on the GPU */
+    SvpTick    pend[MAX_TICKS];
+    int        pend_slot[MAX_TICKS];  /* GPU output slot of an interpolated tick, -1: show the nearer source frame */
+    int        npend;
+    int        pend_gpu;              /* a GPU job was submitted for the pending interval */
+    AVFrame   *pend_prev, *pend_cur;
     AVRational src_rate;       /* input frame rate, may be 0/0 */
     AVFrame   *prev;
     double     prev_time;
@@ -115,8 +124,8 @@ static AVFrame *new_like(const AVFrame *ref)
     return o;
 }
 
-/* What an output tick shows: a source frame, or a frame synthesized on the GPU. */
-static AVFrame *svp_synthesize(SvpFlowContext *s, const AVFrame *prev, const AVFrame *cur, const SvpTick *tk)
+/* What an output tick shows: a source frame, or a synthesized frame from GPU output slot `slot`. */
+static AVFrame *tick_frame(SvpFlowContext *s, const AVFrame *prev, const AVFrame *cur, const SvpTick *tk, int slot, int use_gpu)
 {
     const AVFrame *src;
     if (tk->kind == SVP_TICK_COPY_CUR || !prev) {
@@ -125,25 +134,19 @@ static AVFrame *svp_synthesize(SvpFlowContext *s, const AVFrame *prev, const AVF
         src = prev;
     } else {
         src = tk->t < 0.5 ? prev : cur;                       /* nearest frame: scene cuts, GPU trouble */
-        if (s->gpu && !s->gpu_failed && !s->cut) {
+        if (use_gpu && slot >= 0) {
             AVFrame *o = new_like(cur);
-            if (o) {
-                if (svp_gpu_synthesize(s->gpu, s->cur_slot ^ 1, s->cur_slot, 2, tk->t, s->mask_static) == 0 &&
-                    svp_gpu_download(s->gpu, 2, o->data, o->linesize) == 0)
-                    return o;
-                av_frame_free(&o);
-            }
-            if (svp_gpu_lost(s->gpu))
-                s->gpu_failed = 1;
+            if (o && svp_gpu_download(s->gpu, slot, o->data, o->linesize) == 0)
+                return o;
+            av_frame_free(&o);
         }
     }
     return av_frame_clone(src);
 }
 
-static int emit(AVFilterContext *ctx, const AVFrame *prev, const AVFrame *cur, const SvpTick *tk)
+static int emit_frame(AVFilterContext *ctx, AVFrame *out, const SvpTick *tk)
 {
     SvpFlowContext *s = ctx->priv;
-    AVFrame *out = svp_synthesize(s, prev, cur, tk);
     if (!out)
         return AVERROR(ENOMEM);
     out->pts      = tk->out_pts;
@@ -165,19 +168,57 @@ static void log_stats(AVFilterContext *ctx)
            "svpflow: late=%"PRId64"/%"PRId64"\n", s->late, s->emitted);
 }
 
+/* Emits the frames of the pending interval, waiting for its GPU job first (normally already finished: it had a whole
+ * source frame interval to run). */
+static int complete_pending(AVFilterContext *ctx)
+{
+    SvpFlowContext *s = ctx->priv;
+    int ret = 0, use_gpu = 0;
+    if (!s->npend)
+        return 0;
+    if (s->pend_gpu) {
+        int64_t t0 = av_gettime_relative();
+        if (svp_gpu_wait(s->gpu) < 0) {
+            if (svp_gpu_lost(s->gpu)) {
+                s->gpu_failed = 1;
+                av_log(ctx, AV_LOG_WARNING, "svpflow: GPU lost, interpolating by nearest frame\n");
+            }
+        } else {
+            use_gpu = !svp_gpu_scene_cut(s->gpu, s->scene_threshold);
+        }
+        if (av_gettime_relative() - t0 > 2000)
+            s->late++;                                          /* the GPU had not finished within a source interval */
+    }
+    for (int i = 0; i < s->npend; i++) {
+        int r = emit_frame(ctx, tick_frame(s, s->pend_prev, s->pend_cur, &s->pend[i], s->pend_slot[i], use_gpu), &s->pend[i]);
+        if (r < 0 && ret >= 0)
+            ret = r;
+    }
+    s->npend = 0;
+    s->pend_gpu = 0;
+    av_frame_free(&s->pend_prev);
+    av_frame_free(&s->pend_cur);
+    return ret;
+}
+
 static int process(AVFilterContext *ctx, AVFrame *cur)
 {
     SvpFlowContext *s = ctx->priv;
     AVFilterLink *inlink = ctx->inputs[0];
     SvpTick ticks[MAX_TICKS];
-    double now;
-    int n, ret = 0, interp = 0;
-    int64_t t0 = av_gettime_relative();
+    double now, ts[SVP_MAX_INTERVAL_FRAMES];
+    int outs[SVP_MAX_INTERVAL_FRAMES], n, nint = 0, ret;
 
     if (cur->pts != AV_NOPTS_VALUE)
         now = cur->pts * av_q2d(inlink->time_base);
     else
         now = s->prev ? s->prev_time + av_q2d(av_inv_q(s->src_rate)) : 0.0;
+
+    ret = complete_pending(ctx);                              /* also leaves the GPU idle for the upload below */
+    if (ret < 0) {
+        av_frame_free(&cur);
+        return ret;
+    }
 
     int ns = s->cur_slot ^ 1;                                 /* the new frame goes into the slot that does not hold prev */
     if (s->gpu && !s->gpu_failed && svp_gpu_upload(s->gpu, ns, (const uint8_t *const *)cur->data, cur->linesize) < 0) {
@@ -187,28 +228,32 @@ static int process(AVFilterContext *ctx, AVFrame *cur)
     s->cur_slot = ns;
 
     n = svp_timing_push(&s->timing, now, ticks, MAX_TICKS);
-    for (int i = 0; i < n; i++)
-        interp |= ticks[i].kind == SVP_TICK_INTERP;
     if (n && ticks[0].kind == SVP_TICK_COPY_CUR && s->gpu)
         svp_gpu_reset_state(s->gpu);                            /* a restart of the timeline forgets the motion history */
 
-    s->cut = 0;
-    if (interp && s->prev) {
-        if (!s->gpu || s->gpu_failed ||
-            svp_gpu_analyse(s->gpu, ns ^ 1, ns, s->quality) < 0 || svp_gpu_clean(s->gpu) < 0) {
-            if (s->gpu && svp_gpu_lost(s->gpu))
-                s->gpu_failed = 1;
-            s->cut = 1;                                         /* no usable motion data: show the nearest frame */
-        } else {
-            s->cut = svp_gpu_scene_cut(s->gpu, s->scene_threshold);
+    for (int i = 0; i < n; i++) {                             /* interpolated ticks get GPU output slots 2, 3, ... */
+        s->pend[i] = ticks[i];
+        s->pend_slot[i] = -1;
+        if (ticks[i].kind == SVP_TICK_INTERP && nint < SVP_MAX_INTERVAL_FRAMES) {
+            ts[nint] = ticks[i].t;
+            outs[nint] = 2 + nint;
+            s->pend_slot[i] = outs[nint++];
         }
     }
-    for (int i = 0; i < n && ret >= 0; i++)
-        ret = emit(ctx, s->prev, cur, &ticks[i]);
+    s->npend = n;
+    s->pend_gpu = 0;
+    if (nint && s->prev && s->gpu && !s->gpu_failed) {
+        if (svp_gpu_submit_interval(s->gpu, ns ^ 1, ns, s->quality, s->mask_static, ts, outs, nint) == 0)
+            s->pend_gpu = 1;
+        else if (svp_gpu_lost(s->gpu))
+            s->gpu_failed = 1;
+    }
+    s->pend_prev = s->prev ? av_frame_clone(s->prev) : NULL;
+    s->pend_cur  = av_frame_clone(cur);
+    if (!s->pend_gpu)
+        ret = complete_pending(ctx);                          /* nothing to wait for: emit now */
 
     av_frame_free(&s->prev);
-    if (s->frames_seen && now > s->prev_time && av_gettime_relative() - t0 > (int64_t)((now - s->prev_time) * 1e6))
-        s->late++;                                              /* more work than the source frame interval */
     s->prev      = cur;
     s->prev_time = now;
     s->frames_seen++;
@@ -220,13 +265,13 @@ static int flush_tail(AVFilterContext *ctx)
 {
     SvpFlowContext *s = ctx->priv;
     SvpTick ticks[MAX_TICKS];
-    int n, ret = 0;
+    int n, ret = complete_pending(ctx);
 
-    if (s->passthrough || !s->prev || s->frames_seen < 2)   /* single frame: nothing to hold */
-        return 0;
+    if (ret < 0 || s->passthrough || !s->prev || s->frames_seen < 2)   /* single frame: nothing to hold */
+        return ret;
     n = svp_timing_flush(&s->timing, ticks, MAX_TICKS);
     for (int i = 0; i < n && ret >= 0; i++)
-        ret = emit(ctx, s->prev, s->prev, &ticks[i]);
+        ret = emit_frame(ctx, tick_frame(s, s->prev, s->prev, &ticks[i], -1, 0), &ticks[i]);
     return ret;
 }
 
@@ -272,6 +317,10 @@ static int activate(AVFilterContext *ctx)
 static av_cold void uninit(AVFilterContext *ctx)
 {
     SvpFlowContext *s = ctx->priv;
+    if (s->pend_gpu)
+        svp_gpu_wait(s->gpu);
+    av_frame_free(&s->pend_prev);
+    av_frame_free(&s->pend_cur);
     av_frame_free(&s->prev);
     svp_gpu_destroy(s->gpu);
     s->gpu = NULL;

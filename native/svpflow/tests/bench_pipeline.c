@@ -56,6 +56,35 @@ int main(int argc, char **argv)
     printf("  upload %.2f  analyse %.2f  clean %.2f  synth %.2f (%.2f per frame)  download %.2f\n", tu / iters, ta / iters, tc / iters, ts / iters, ts / nsyn, td / iters);
     printf("  GPU per synthesized frame: select %.2f  warp %.2f\n", tsel / nsyn, twarp / nsyn);
     printf("  total %.2f ms per source frame; budget at 23.976 fps: 41.7 ms\n", (tu + ta + tc + ts + td) / iters);
+    /* real-time simulation of the pipelined filter: one source frame every 41.7 ms; per frame the filter waits for the
+     * previous interval, downloads its frames, uploads the new frame and submits the next interval */
+    double period = 1001.0 / 24.0, step_sum = 0, step_max = 0, wait_sum = 0; int late = 0, nrt = iters;
+    double next = now_ms();
+    for (int k = 0; k < nrt; k++) {
+        double t0 = now_ms();
+        if (k > 0) {
+            if (svp_gpu_wait(g)) return 8;
+            double tw = now_ms() - t0; wait_sum += tw; if (tw > 2.0) late++;
+            int n = (k & 1) ? 3 : 2;
+            for (int i = 0; i < n; i++) if (svp_gpu_download(g, 2 + i, out, strides)) return 9;
+        }
+        const uint8_t *planes[3] = { ys[k % NF], uv, NULL };
+        int cur = k & 1, prev = cur ^ 1;
+        if (svp_gpu_upload(g, cur, planes, strides)) return 10;
+        if (k > 0) {
+            int n = ((k + 1) & 1) ? 3 : 2;
+            double tt[3] = { 0.4, 0.8, 0.2 }; int oo[3] = { 2, 3, 4 };
+            if (svp_gpu_submit_interval(g, prev, cur, quality, 0, tt, oo, n)) return 11;
+        }
+        double st = now_ms() - t0; step_sum += st; if (st > step_max) step_max = st;
+        next += period;
+        double sl = next - now_ms();
+        if (sl > 0) { struct timespec ts = { 0, (long)(sl * 1e6) }; nanosleep(&ts, NULL); }
+    }
+    svp_gpu_wait(g);
+    printf("pipelined, real time (one source frame per %.1f ms, %d frames):\n", period, nrt);
+    printf("  filter step blocks %.2f ms on average (max %.2f), of which waiting for the GPU %.2f ms; %d late collections\n",
+           step_sum / nrt, step_max, wait_sum / (nrt - 1), late);
     svp_gpu_destroy(g);
     return 0;
 }

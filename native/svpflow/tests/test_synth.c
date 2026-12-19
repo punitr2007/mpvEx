@@ -109,8 +109,38 @@ static void test_static_logo(void)
     free(gt); free(out); free(uv); svp_gpu_destroy(g);
 }
 
+/* one submission per interval must give exactly the frames of the step-by-step calls, and the same cut decision */
+static void test_async_interval_matches_sync(void)
+{
+    uint8_t *prev = malloc(W * H), *cur = malloc(W * H), *a = malloc(W * H), *b = malloc(W * H);
+    uint8_t *uva = malloc(W * H / 2 + 64), *uvb = malloc(W * H / 2 + 64);
+    frame(prev, W, H, 0, 0, 0); frame(cur, W, H, 8, 4, 0);
+    const double ts[3] = { 0.4, 0.8, 0.2 };
+    const int outs[3] = { 2, 3, 4 };
+    SvpGpu *gs = svp_gpu_create(0, W, H, SVP_PIX_NV12), *ga = svp_gpu_create(0, W, H, SVP_PIX_NV12);
+    CHECK(gs && ga);
+    upload_luma(gs, 0, prev); upload_luma(gs, 1, cur); pair(gs, 0, 1);
+    upload_luma(ga, 0, prev); upload_luma(ga, 1, cur);
+    CHECK(svp_gpu_submit_interval(ga, 0, 1, 1, 0, ts, outs, 3) == 0);
+    CHECK(svp_gpu_wait(ga) == 0);
+    CHECK(svp_gpu_scene_cut(ga, 0.55) == svp_gpu_scene_cut(gs, 0.55));
+    for (int i = 0; i < 3; i++) {
+        CHECK(svp_gpu_synthesize(gs, 0, 1, 2, ts[i], 0) == 0);
+        download(gs, 2, a, uva);
+        download(ga, outs[i], b, uvb);
+        CHECK(memcmp(a, b, W * H) == 0);
+        CHECK(memcmp(uva, uvb, 2 * ((W + 1) / 2) * ((H + 1) / 2)) == 0);
+    }
+    CHECK(svp_gpu_submit_interval(ga, 0, 1, 1, 0, ts, outs, SVP_MAX_INTERVAL_FRAMES + 1) < 0);     /* too many frames */
+    const int bad[1] = { 1 };
+    CHECK(svp_gpu_submit_interval(ga, 0, 1, 1, 0, ts, bad, 1) < 0);                               /* output into a source slot */
+    puts("async interval: 3 frames identical to the synchronous path, same cut decision");
+    free(prev); free(cur); free(a); free(b); free(uva); free(uvb); svp_gpu_destroy(gs); svp_gpu_destroy(ga);
+}
+
 int main(void)
 {
+    test_async_interval_matches_sync();
     test_translate(0.5);
     test_translate(0.25);
     test_cut_and_fade();

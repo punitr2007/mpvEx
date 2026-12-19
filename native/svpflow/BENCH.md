@@ -73,3 +73,25 @@ same phone: no motion smoothing 0 drops in 30 s; the app's CPU blend filter at 6
 filter does its GPU work synchronously inside mpv's filter step (about 38 ms per source frame) and then emits 2-3 frames
 at once, already late. Next step: asynchronous pipelining (submit without waiting, emit the previous interval's frames
 while the GPU works on the next), then the image/sampler or QCOM block-match path for more headroom.
+
+## Pipelined (asynchronous) filter: on-device playback (2026-12-19)
+
+The filter now records one GPU submission per source interval (analysis, cleanup, a GPU pack pass that replaced the
+host round trip, and synthesis of every in-between frame into its own output slot) and returns without waiting. The
+next source frame collects the finished frames, which had a whole source interval to complete. One source frame of
+added latency; timestamps unchanged. The asynchronous interval produces byte-identical frames to the step-by-step path
+(`test_synth`, `test_async_interval_matches_sync`).
+
+Playback in the app, Ben10 episode (1080p H.264 MPEG-TS, 23.976 fps), medium quality, iQOO Neo 10R:
+
+| | output | dropped frames | A-V |
+|---|---|---|---|
+| synchronous filter (before) | 59.9 fps | 157 within 10 s, fallback switched it off | |
+| pipelined filter | 59.94 fps | 12, all in the first 5 s, then none for the rest of the minute | +0.00001 s |
+
+Note on benchmarks: GPU timings of the same work vary between 38 and 85 ms per source frame from run to run on this
+phone when the benchmark runs in the background; the governor clocks the GPU differently than during foreground
+playback, so in-app playback is the measurement that counts.
+
+Deployment note: builds made with `-Pandroid.injected.build.abi=arm64-v8a` are test-only and carry a lower version
+code; install them with `adb install -r -d -t`.
