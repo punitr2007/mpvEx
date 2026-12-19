@@ -1,0 +1,6 @@
+if(NOT TARGET SPIRV)
+  add_library(SPIRV INTERFACE IMPORTED)
+  if(TARGET glslang::SPIRV)
+    target_link_libraries(SPIRV INTERFACE glslang::SPIRV)
+  endif()
+endif()

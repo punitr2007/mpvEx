@@ -1,0 +1,7 @@
+if(NOT TARGET glslang::glslang)
+  include("${NCNN_ANDROID}/lib/cmake/glslang/glslang-targets.cmake")
+endif()
+if(NOT TARGET glslang)
+  add_library(glslang INTERFACE IMPORTED)
+  target_link_libraries(glslang INTERFACE glslang::glslang)
+endif()

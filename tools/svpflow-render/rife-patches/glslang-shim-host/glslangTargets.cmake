@@ -1,0 +1,5 @@
+find_package(glslang CONFIG REQUIRED)
+if(NOT TARGET glslang)
+ add_library(glslang INTERFACE IMPORTED)
+ target_link_libraries(glslang INTERFACE glslang::glslang)
+endif()
