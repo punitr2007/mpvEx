@@ -16,7 +16,8 @@ typedef enum {
     SVP_PIX_YUV420P10    /* 16-bit container, three planes */
 } SvpPixFmt;
 
-#define SVP_GPU_SLOTS 4
+#define SVP_GPU_SLOTS 6              /* 2 source frames + up to 4 synthesized frames of one interval */
+#define SVP_MAX_INTERVAL_FRAMES 4
 
 typedef struct SvpGpu SvpGpu;
 
@@ -60,6 +61,15 @@ int svp_gpu_scene_cut(const SvpGpu *g, double threshold);
 
 /* Forget temporal state (static-block counters); call on a discontinuity. */
 void svp_gpu_reset_state(SvpGpu *g);
+
+/* Asynchronous interval: records analysis, cleanup and the synthesis of n frames (times t[i] in (0,1) into out_slots[i],
+ * n <= SVP_MAX_INTERVAL_FRAMES) as one GPU submission and returns without waiting. Call svp_gpu_wait() before reading
+ * the output slots, svp_gpu_scene_cut() or uploading into any slot. */
+int svp_gpu_submit_interval(SvpGpu *g, int prev_slot, int cur_slot, int quality, int mask_static,
+                            const double *t, const int *out_slots, int n);
+
+/* Waits for the last asynchronous submission (no-op if none). 0 on success, negative if the GPU failed. */
+int svp_gpu_wait(SvpGpu *g);
 
 /* GPU time of each stage of the last svp_gpu_analyse(), in milliseconds. Returns the number of stages written
  * (0 when the device has no usable timestamps). `names` points to static strings. */

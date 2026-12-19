@@ -1,0 +1,31 @@
+#version 450
+// Packs what synthesis needs per block, updates the still-block counters and counts textured / unmatched blocks
+// for the scene-cut decision. Runs on the GPU so that a whole interval can be submitted without a host round trip.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly  buffer VF { ivec2 v[]; } vf;      // cleaned forward field
+layout(std430, set = 0, binding = 1) readonly  buffer VB { ivec2 v[]; } vb;      // cleaned backward field
+layout(std430, set = 0, binding = 2) readonly  buffer CF { ivec2 v[]; } cf;      // forward confidence (.x float bits, .y stats)
+layout(std430, set = 0, binding = 3) readonly  buffer CB { ivec2 v[]; } cb;      // backward confidence
+layout(std430, set = 0, binding = 4) writeonly buffer PR { ivec4 p[]; } params;
+layout(std430, set = 0, binding = 5) buffer ST { uint c[]; } still;
+layout(std430, set = 0, binding = 6) buffer SS { uint textured; uint bad; } stats;
+layout(push_constant) uniform P { int nb; } pc;
+
+void main()
+{
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.nb)
+        return;
+    ivec2 f = vf.v[i], b = vb.v[i], c = cf.v[i], d = cb.v[i];
+    int mad4 = (c.y >> 8) & 0xFF, en4 = c.y & 0xFF;                          // both x4
+    bool isStill = abs(f.x) <= 1 && abs(f.y) <= 1 && mad4 < 8;
+    uint cnt = isStill ? min(still.c[i] + 1u, 255u) : 0u;
+    still.c[i] = cnt;
+    if (en4 >= 24) {                                                          // energy >= 6
+        atomicAdd(stats.textured, 1u);
+        if (mad4 > (en4 * 6) / 10 + 16)                                       // mad > 0.6 * energy + 4
+            atomicAdd(stats.bad, 1u);
+    }
+    params.p[2 * i]     = ivec4(f, b);
+    params.p[2 * i + 1] = ivec4(c.x, d.x, cnt >= 3u ? 1 : 0, 0);
+}
