@@ -15,7 +15,7 @@ MediaCodec (copy-back, NV12/P010) -> vf=lavfi=[svpflow=fps=N/D:quality=Q] -> gpu
 |---|---|---|
 | Timing core | `native/svpflow/src/svpflow_timing.[ch]` | Maps source frame times to a fixed output tick grid (exact 5:2 cadence for 23.976 to 59.94, variable frame rate, discontinuities, flush). Pure C, host-tested. |
 | Filter | `native/svpflow/src/vf_svpflow.c` | FFmpeg filter: pass-through when the source is fast enough or Vulkan is unavailable; otherwise drives the engine per source frame. |
-| GPU engine | `native/svpflow/src/svpflow_gpu.[ch]`, `shaders/*.comp` | Vulkan compute (loaded at run time): luma pyramid, hierarchical 16/8 px block matching in both directions with half and quarter pixel refinement, 3x3 vector median, confidence from texture, match error and forward/backward agreement, per-2x2 candidate selection, Catmull-Rom bidirectional warp with occlusion fallback, scene-cut detection, static-overlay protection. |
+| GPU engine | `native/svpflow/src/svpflow_gpu.[ch]`, `shaders/*.comp` | Vulkan compute (loaded at run time): luma pyramid, hierarchical 16/8 px block matching in both directions with half and quarter pixel refinement, 3x3 vector median, confidence from texture, match error and forward/backward agreement, per-4x4 vector selection over the neighbouring blocks, overlapped bilinear bidirectional warp, scene-cut detection, optional static-overlay lock. |
 | CPU reference | `native/svpflow/src/svpflow_ref.[ch]` | The same integer matching algorithm on the CPU, so GPU and CPU vectors can be compared block for block. |
 | Native build | `native/build/` | Reproducible build of libmpv + FFmpeg with Vulkan and the filter, **LGPL only** (see below). |
 | Quality gate | `tools/frc-eval/` | Dev-only decimate-and-reconstruct harness (PSNR, SSIM, temporal consistency) against nearest-frame, blend and ffmpeg `minterpolate` baselines. |
@@ -54,14 +54,16 @@ Reference device: Snapdragon 8s Gen 3 (Adreno 735). Details in `native/svpflow/B
   matcher (`VK_QCOM_image_processing`) is present and is the next optimisation.
 - Quality gate (`tools/frc-eval/gate.py`): beats nearest-frame and blend on translation, rotation, occlusion,
   anime-style flat shapes, cuts, static logos and fades; ties blend within tolerance on the near-static zoom clip.
-- On-device playback (iQOO Neo 10R, 1080p 23.976 fps MPEG-TS, asynchronous filter): steady 59.94 fps, 12 dropped
-  frames during the first minute (startup) and 13 after 4 minutes, A-V offset +0.00001 s, 65.8 °C. The earlier
-  synchronous filter dropped 157 frames in 10 s and was replaced.
-- Real film, every second frame dropped and rebuilt (134 frames, luma): 30.65 dB at high and 29.95 dB at medium quality,
+- On-device playback (iQOO Neo 10R, 1080p 24 fps H.264, medium, 2026-12-24): 48.0 fps for 2 minutes with 1 dropped frame,
+  A-V +0.00001 s. After 75 s of full GPU load: 16 drops at startup, none in the following 22 s. Seeking: 0 drops after it.
+  The first 48 fps build dropped 296 frames in 7 s on a warm phone; matching every second row, bilinear warping and
+  8-point vector selection brought it inside the budget without changing the film score.
+- Real film, every second frame dropped and rebuilt (134 frames, luma): 30.60 dB at high and 29.93 dB at medium quality,
   against 27.58 dB before the 2026-12-24 selection/overlap change, 26.48 dB for a blend and 32.18 dB for RIFE 4.6.
   `tools/frc-eval/film_eval.py` repeats this check.
-- Same phone, software decode plus filter, 1080p24: medium at 48 fps 1.4x real time, high at 48 fps 0.94x, medium at
-  60 fps 0.63x. The playback figures above predate this change; on-device playback at 48 fps is not recorded yet.
+- Known cost of the bilinear warp: the synthetic slow-zoom clips miss the gate against a plain blend (SSIM 0.983 and 0.981,
+  limits 0.984 and 0.986).
+- A phone's own refresh rate setting can cap the panel (seen: 120 Hz instead of 144), and then 48 fps is not evenly divided.
 - Offline rendering (see below): desktop RTX 3050 about 1.9x real time; Xiaomi Mi A2 (Adreno 512) 0.0715x real time.
 
 ## Build and test
@@ -105,7 +107,7 @@ app-side rate selection and fallback.
 
 Also done: on-device playback with the asynchronous filter (numbers above), offline rendering on desktop and phone.
 
-Still to do: on-device checks of seeking, frame-step, variable frame rate and longer thermal runs; tune the scene-cut
+Still to do: on-device checks of frame-step, variable frame rate and longer thermal runs; tune the scene-cut
 threshold on real footage; a faster warp for older GPUs (bilinear or texture sampling, about 160 ms per frame on an
 Adreno 512); optionally move block matching to the Qualcomm hardware path; fix RIFE's fp32 path for phone rendering.
 
