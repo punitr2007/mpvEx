@@ -298,7 +298,7 @@ static int build_pipelines(SvpGpu *g)
     if (make_pipe(g, &g->pipe_match, svp_spv_match,   sizeof(svp_spv_match),   4, 64) < 0) return -1;
     if (make_pipe(g, &g->pipe_coarse, svp_spv_match_coarse, sizeof(svp_spv_match_coarse), 4, 64) < 0) return -1;
     if (make_pipe(g, &g->pipe_clean, svp_spv_clean, sizeof(svp_spv_clean), 5, 36) < 0) return -1;
-    if (make_pipe(g, &g->pipe_select, svp_spv_select, sizeof(svp_spv_select), 4, 52) < 0) return -1;
+    if (make_pipe(g, &g->pipe_select, svp_spv_select, sizeof(svp_spv_select), 4, 48) < 0) return -1;
     if (make_pipe(g, &g->pipe_synth, svp_spv_synth, sizeof(svp_spv_synth), 4, 44) < 0) return -1;
     if (make_pipe(g, &g->pipe_expand, svp_spv_expand, sizeof(svp_spv_expand), 2, 20) < 0) return -1;
     if (make_pipe(g, &g->pipe_pack, svp_spv_pack, sizeof(svp_spv_pack), 7, 4) < 0) return -1;
@@ -802,14 +802,14 @@ int svp_gpu_read_confidence(SvpGpu *g, int dir, float *conf, int *blocks_w, int 
 
 /* ---- synthesis ---- */
 
-typedef struct { int w, h, gw, gh, bw, bh; float t; int maskStatic; float occ; int poff, ppitch, bps, shift; } SelPush;
+typedef struct { int w, h, gw, gh, bw, bh; float t; int maskStatic; int poff, ppitch, bps, shift; } SelPush;
 typedef struct { int plane, chan, bps, pw, ph, poff, ppitch, gw, gh, maxv; float t; } SynthPush;
 
 static int record_synth(SvpGpu *g, Rec *rc, int prev_slot, int cur_slot, int out_slot, double t, int mask_static)
 {
     int gw = (g->width + 3) / 4, gh = (g->height + 3) / 4;       /* 4x4 luma groups */
     SelPush sp = { .w = g->width, .h = g->height, .gw = gw, .gh = gh, .bw = svp_grid_dim(g->width, 0), .bh = svp_grid_dim(g->height, 0),
-                   .t = (float)t, .maskStatic = mask_static != 0, .occ = 24.0f, .poff = (int)g->plane_off[0], .ppitch = (int)g->plane_pitch[0],
+                   .t = (float)t, .maskStatic = mask_static != 0, .poff = (int)g->plane_off[0], .ppitch = (int)g->plane_pitch[0],
                    .bps = g->bps, .shift = g->shift };
     VkBuffer sb[4] = { g->slots[prev_slot].buf, g->slots[cur_slot].buf, g->params.buf, g->sel.buf };
     if (rec_dispatch(rc, &g->pipe_select, sb, 4, &sp, sizeof(sp), ((uint32_t)gw + 7) / 8, ((uint32_t)gh + 7) / 8) < 0) return -1;

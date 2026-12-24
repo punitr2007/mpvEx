@@ -3,6 +3,13 @@
 Last worked on 2026-12-20. Goal: render RIFE-quality interpolation (like REAL Video Enhancer's rife-4.26 output)
 on the phone itself, as an offline transcode, starting with a Xiaomi Mi A2.
 
+## Update 2026-12-24: works on the iQOO Neo 10R
+
+The Adreno 735 has fp16 storage, so RIFE's normal path works: correct frames, no reboot. nihui's build with RIFE 4.6 through
+`rife-phone.sh` turned 10 s of 1080p24 film into 48 fps in 185 s (18.5x slower than real time, much of it PNG
+files). `rife-phone.sh` now defaults to 48 fps and RIFE 4.6 and no longer forces fp32, which is black everywhere. The rest of
+this file is about the Mi A2.
+
 ## Where things are
 
 | What | Where |
@@ -101,6 +108,5 @@ Usage: `CHUNK=120 nohup sh rife-phone.sh in.mp4 out.mkv 60 rife-v4.26 > rife.log
 
 - Run RIFE on the phone's CPU (nihui build `-g -1` gives correct output). Speed is not measured yet; probably
   seconds per frame.
-- Use a phone whose GPU has fp16 storage (the iQOO Neo 10R's Adreno 735 has it). The default fp16 path works there
-  in principle, and memory is far less tight (12 GB).
+- Use a phone whose GPU has fp16 storage (done: iQOO Neo 10R, see the update above).
 - Render RIFE on the PC with REAL Video Enhancer's backend (TensorRT on the RTX 3050) and copy the result to the phone.
