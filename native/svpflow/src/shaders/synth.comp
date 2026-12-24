@@ -25,42 +25,6 @@ float sampleC(int x, int y, int c)
     uint o = uint(pc.poff + y * pc.ppitch + (x * pc.chan + c) * pc.bps);
     return pc.bps == 1 ? float(rdC(o)) : float(rdC(o) | (rdC(o + 1u) << 8));
 }
-// Catmull-Rom weights for the four taps around the sample position (sharper than bilinear, so warping does not soften detail)
-vec4 cubicW(float f)
-{
-    float f2 = f * f, f3 = f2 * f;
-    return vec4(-0.5 * f3 + f2 - 0.5 * f, 1.5 * f3 - 2.5 * f2 + 1.0, -1.5 * f3 + 2.0 * f2 + 0.5 * f, 0.5 * f3 - 0.5 * f2);
-}
-float cubicP(vec2 p, int c)
-{
-    ivec2 i = ivec2(floor(p)); vec2 f = p - vec2(i);
-    if (f.x == 0.0 && f.y == 0.0)
-        return sampleP(i.x, i.y, c);
-    vec4 wx = cubicW(f.x), wy = cubicW(f.y);
-    float acc = 0.0;
-    for (int j = 0; j < 4; j++) {
-        float row = wx.x * sampleP(i.x - 1, i.y + j - 1, c) + wx.y * sampleP(i.x, i.y + j - 1, c)
-                  + wx.z * sampleP(i.x + 1, i.y + j - 1, c) + wx.w * sampleP(i.x + 2, i.y + j - 1, c);
-        acc += wy[j] * row;
-    }
-    return acc;
-}
-float cubicC(vec2 p, int c)
-{
-    ivec2 i = ivec2(floor(p)); vec2 f = p - vec2(i);
-    if (f.x == 0.0 && f.y == 0.0)
-        return sampleC(i.x, i.y, c);
-    vec4 wx = cubicW(f.x), wy = cubicW(f.y);
-    float acc = 0.0;
-    for (int j = 0; j < 4; j++) {
-        float row = wx.x * sampleC(i.x - 1, i.y + j - 1, c) + wx.y * sampleC(i.x, i.y + j - 1, c)
-                  + wx.z * sampleC(i.x + 1, i.y + j - 1, c) + wx.w * sampleC(i.x + 2, i.y + j - 1, c);
-        acc += wy[j] * row;
-    }
-    return acc;
-}
-
-// bilinear, used for chroma: half resolution, where the extra sharpness of the cubic kernel is not visible
 float linP(vec2 p, int c)
 {
     ivec2 i = ivec2(floor(p)); vec2 f = p - vec2(i);
@@ -74,10 +38,10 @@ float linC(vec2 p, int c)
 
 ivec4 selAt(ivec2 g) { return sel.s[clamp(g.y, 0, pc.gh - 1) * pc.gw + clamp(g.x, 0, pc.gw - 1)]; }
 
-float warp(vec2 p, vec2 vd, int c, bool sharp)
+// Bilinear on purpose: a 16-tap cubic took twice the time and scored the same on real film.
+float warp(vec2 p, vec2 vd, int c)
 {
-    vec2 a = p - pc.t * vd, b = p + (1.0 - pc.t) * vd;
-    return sharp ? mix(cubicP(a, c), cubicC(b, c), pc.t) : mix(linP(a, c), linC(b, c), pc.t);
+    return mix(linP(p - pc.t * vd, c), linC(p + (1.0 - pc.t) * vd, c), pc.t);
 }
 
 void main()
@@ -102,10 +66,10 @@ void main()
             if (own.z == 2)
                 v = pc.t < 0.5 ? sampleP(x, y, c) : sampleC(x, y, c);       // static overlay: untouched source
             else if (uniformV)
-                v = warp(p, vec2(v00) * vs, c, pc.plane == 0);
+                v = warp(p, vec2(v00) * vs, c);
             else                                                            // neighbours disagree: overlapped blend hides the seam
-                v = mix(mix(warp(p, vec2(v00) * vs, c, false), warp(p, vec2(v10) * vs, c, false), f.x),
-                        mix(warp(p, vec2(v01) * vs, c, false), warp(p, vec2(v11) * vs, c, false), f.x), f.y);
+                v = mix(mix(warp(p, vec2(v00) * vs, c), warp(p, vec2(v10) * vs, c), f.x),
+                        mix(warp(p, vec2(v01) * vs, c), warp(p, vec2(v11) * vs, c), f.x), f.y);
             uint u = uint(clamp(int(floor(v + 0.5)), 0, pc.maxv));
             packed |= u << uint((i * es + c * pc.bps) * 8);
         }

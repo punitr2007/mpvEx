@@ -344,6 +344,7 @@ class MPVView(
   private var svpMonitor: Runnable? = null
   private var svpRetry: Runnable? = null
   private var svpOutFps = 0.0
+  private var svpActive: String? = null      // the filter currently in mpv's chain
 
   private fun svpSelected(): Boolean =
     motionPreferences.enableMotionSmoothing.get() &&
@@ -368,12 +369,12 @@ class MPVView(
     stopSvpMonitor()
     svpRetry?.let { svpHandler.removeCallbacks(it) }
     svpRetry = null
-    runCatching { MPVLib.command("vf", "remove", "@svp") }
-    if (!svpSelected()) return
+    if (!svpSelected()) return removeSvpFilter()
     // Some containers (MPEG-TS, live streams) only report their frame rate once decoding has started.
     val cfps = MPVLib.getPropertyDouble("container-fps")?.takeIf { it > 0 }
       ?: MPVLib.getPropertyDouble("estimated-vf-fps")?.takeIf { it > 0 }
     if (cfps == null) {
+      removeSvpFilter()
       if (attempt < SVP_RATE_RETRIES) {
         svpRetry = Runnable { applySvpFlow(attempt + 1) }.also { svpHandler.postDelayed(it, 250) }
       } else {
@@ -384,18 +385,30 @@ class MPVView(
     val (sn, sd) = SvpTargetRate.rationalOf(cfps)
     val rate = SvpTargetRate.choose(sn, sd, displayRefreshRates(), motionPreferences.svpMatchDisplay.get())
     if (rate == null) {
+      removeSvpFilter()
       Log.i(TAG, "svpflow: ${"%.3f".format(cfps)} fps needs no conversion")
       return
     }
     val quality = motionPreferences.svpQuality.get().filterName
     svpOutFps = rate.first.toDouble() / rate.second
-    Log.w(TAG, "svpflow: $sn/$sd -> ${rate.first}/${rate.second} fps (quality $quality)")
-    MPVLib.command("vf", "add", "@svp:lavfi=[svpflow=fps=${rate.first}/${rate.second}:quality=$quality]")
-    runCatching {
-      MPVLib.command("show-text", "Smooth motion: %.3f → %.2f fps".format(sn.toDouble() / sd, svpOutFps), "2500")
+    val filter = "lavfi=[svpflow=fps=${rate.first}/${rate.second}:quality=$quality]"
+    // Two callers run when a file opens; adding the same filter again would restart it and drop frames.
+    if (filter != svpActive) {
+      removeSvpFilter()
+      Log.w(TAG, "svpflow: $sn/$sd -> ${rate.first}/${rate.second} fps (quality $quality)")
+      MPVLib.command("vf", "add", "@svp:$filter")
+      svpActive = filter
+      runCatching {
+        MPVLib.command("show-text", "Smooth motion: %.3f → %.2f fps".format(sn.toDouble() / sd, svpOutFps), "2500")
+      }
     }
     applySurfaceFrameRate(explicitFps = svpOutFps.toFloat())
     startSvpMonitor()
+  }
+
+  private fun removeSvpFilter() {
+    svpActive = null
+    runCatching { MPVLib.command("vf", "remove", "@svp") }
   }
 
   private fun startSvpMonitor() {
@@ -417,7 +430,7 @@ class MPVView(
             }
             if (fallback.onSample(now, (pos * svpOutFps).toLong(), delayed.toLong(), dropped.toLong())) {
               Log.w(TAG, "svpflow cannot keep up (delayed=$delayed dropped=$dropped), turning it off")
-              runCatching { MPVLib.command("vf", "remove", "@svp") }
+              removeSvpFilter()
               android.widget.Toast.makeText(context, "Smooth motion turned off: this device cannot keep up", android.widget.Toast.LENGTH_LONG).show()
               svpMonitor = null
               applySurfaceFrameRate()

@@ -35,11 +35,11 @@ int cost(int x0, int y0, ivec2 v, int limit)       // pref is the zero vector at
     int sad = (pc.B * (abs(v.x) + abs(v.y))) >> 2;
     if (sad >= limit)
         return sad;
-    for (int j = 0; j < pc.B; j++) {
+    for (int j = 0; j < pc.B; j += 2) {                 // every second row, counted twice
         int y = min(y0 + j, pc.h - 1);
         for (int i = 0; i < pc.B; i++) {
             int x = min(x0 + i, pc.w - 1);
-            sad += abs(int(rdA(pc.srcOff + y * pc.srcPitch + x)) - refsample(x, y, v));
+            sad += 2 * abs(int(rdA(pc.srcOff + y * pc.srcPitch + x)) - refsample(x, y, v));
         }
         if (sad >= limit)
             return sad;
