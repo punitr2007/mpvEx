@@ -18,4 +18,4 @@ without those modules. The clean, always-buildable branch with the svpflow engin
 The `svpflow` integration in this branch: `MotionMethod.SVPFLOW`, `SvpQuality`, the quality and "match display"
 settings (`MotionPreferencesScreen.kt`), the `SVPFLOW` case in `MotionManager.applyOptions`, and
 `MPVView.applySvpFlow()` (adds `@svp:lavfi=[svpflow=...]` once the source frame rate is known and runs the slow-device
-fallback monitor). It compiles and its pure logic is unit tested; it has not yet been played on a device.
+fallback monitor). It compiles and its pure logic is unit tested; on-device results are in `docs/svpflow.md`.

@@ -99,3 +99,28 @@ code; install them with `adb install -r -d -t`.
 Longer run, same settings: after 4 minutes of continuous playback, 13 dropped frames in total (one more than after the
 first minute), 59.94 fps, A-V +0.00001 s. Hottest thermal zone 65.8 C, Android thermal status 1 (light); no throttling
 effect on playback was seen.
+
+## 48 fps, film quality and the GPU clock (2026-12-24)
+
+Film quality, luma, 134 frames in three clips of 1080p24 film, every second frame dropped and rebuilt at t = 0.5:
+
+| Engine | PSNR | SSIM (8x8 blocks) | mean error of the worst 1% of blocks |
+|---|---|---|---|
+| blend | 26.48 | 0.8232 | 66.2 |
+| before: 4-pixel selection, unmoved copy where no vector fits (high) | 27.58 | 0.8644 | 73.8 |
+| 12x12 selection over neighbouring blocks, overlapped warp (high) | 30.65 | 0.9069 | 53.8 |
+| + every second matching row, bilinear warp, 8 points (high) | 30.60 | 0.9070 | 53.9 |
+| same, medium | 29.93 | 0.8980 | 57.8 |
+| RIFE 4.6 (full resolution) | 32.18 | 0.9193 | 44.1 |
+
+GPU clock, `bench_pipeline` medium, same phone and minute, cool (battery 33 C):
+
+| Power control | total per source frame (three runs) | late frames of 24 |
+|---|---|---|
+| normal governor | 73.5 / 63.8 / 42.3 ms | 7 / 6 / 7 |
+| held off (sticks after a crash, not used) | 39.6 / 38.6 / 35.0 ms | 1 / 0 / 0 |
+
+Pulsed off and on once per 40 ms (what `boost_clock()` does), 60 frames: 39.6 ms and 0 late, against 64.3 ms and 11 late.
+
+Tried and dropped: reading four pixels per 32-bit load in the matching and warp shaders. Results were identical but the
+Adreno 735 ran them slower (half-resolution matching pass 3.5 to 6.3 ms).
