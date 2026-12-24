@@ -52,8 +52,8 @@ Reference device: Snapdragon 8s Gen 3 (Adreno 735). Details in `native/svpflow/B
 - Frame transfer (upload + download), 1080p NV12: about 0.86 ms per output frame.
 - Motion analysis, 1080p, medium quality: 15.6 ms per source frame pair (24 per second). The Qualcomm hardware block
   matcher (`VK_QCOM_image_processing`) is present and is the next optimisation.
-- Quality gate (`tools/frc-eval/gate.py`): beats nearest-frame and blend on translation, rotation, occlusion,
-  anime-style flat shapes, cuts, static logos and fades; ties blend within tolerance on the near-static zoom clip.
+- Quality gate (`tools/frc-eval/gate.py`, synthetic clips): passes on translation, rotation, occlusion, anime-style flat
+  shapes, cuts, static logos and fades; fails narrowly on the two slow-zoom clips (see below).
 - On-device playback (iQOO Neo 10R, 1080p 24 fps H.264, medium, 2026-12-24): nine opens out of nine held 48.0 fps with
   0 to 22 drops in the first second; a full 2 minute run dropped none after that, A-V +0.00002 s. Seeking: 0 drops after it.
 - GPU clock: the Adreno governor sees the filter's short bursts as a light load and at random held a clock about 1.8x too
@@ -92,8 +92,8 @@ without real-time work.
   audio, subtitles and chapters are copied. A 23.5 minute 1080p episode renders in about 12 minutes on an RTX 3050.
 - `build-android-ffmpeg.sh` + `render-phone.sh` (phone, adb shell or Termux): one arm64 ffmpeg with svpflow and the
   MediaCodec hardware encoder; progress, fps and ETA appear in a notification and in `<output>.status`.
-- `rife-phone.sh` (phone): chunked RIFE interpolation with resume and progress. The pipeline works; RIFE itself does not
-  yet produce correct frames on GPUs without fp16 storage. Findings and patches are in
+- `rife-phone.sh` (phone): chunked RIFE interpolation with resume and progress. The pipeline works; RIFE 4.6
+  works on the Adreno 735; it does not produce correct frames on GPUs without fp16 storage. Findings and patches are in
   [tools/svpflow-render/RIFE-ON-PHONE.md](../tools/svpflow-render/RIFE-ON-PHONE.md).
 
 ## Licence
@@ -111,8 +111,7 @@ app-side rate selection and fallback.
 Also done: on-device playback with the asynchronous filter (numbers above), offline rendering on desktop and phone.
 
 Still to do: on-device checks of frame-step, variable frame rate and longer thermal runs; tune the scene-cut
-threshold on real footage; a faster warp for older GPUs (bilinear or texture sampling, about 160 ms per frame on an
-Adreno 512); optionally move block matching to the Qualcomm hardware path; fix RIFE's fp32 path for phone rendering.
+threshold on real footage; re-measure older GPUs with the bilinear warp; optionally move block matching to the Qualcomm hardware path; fix RIFE's fp32 path for phone rendering.
 
 Design and plan: `docs/superpowers/specs/2026-12-17-svp-style-frc-design.md`,
 `docs/superpowers/plans/2026-12-17-svp-style-frc.md`.
