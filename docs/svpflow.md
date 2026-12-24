@@ -54,10 +54,13 @@ Reference device: Snapdragon 8s Gen 3 (Adreno 735). Details in `native/svpflow/B
   matcher (`VK_QCOM_image_processing`) is present and is the next optimisation.
 - Quality gate (`tools/frc-eval/gate.py`): beats nearest-frame and blend on translation, rotation, occlusion,
   anime-style flat shapes, cuts, static logos and fades; ties blend within tolerance on the near-static zoom clip.
-- On-device playback (iQOO Neo 10R, 1080p 24 fps H.264, medium, 2026-12-24): 48.0 fps for 2 minutes with 1 dropped frame,
-  A-V +0.00001 s. After 75 s of full GPU load: 16 drops at startup, none in the following 22 s. Seeking: 0 drops after it.
-  The first 48 fps build dropped 296 frames in 7 s on a warm phone; matching every second row, bilinear warping and
-  8-point vector selection brought it inside the budget without changing the film score.
+- On-device playback (iQOO Neo 10R, 1080p 24 fps H.264, medium, 2026-12-24): nine opens out of nine held 48.0 fps with
+  0 to 22 drops in the first second; a full 2 minute run dropped none after that, A-V +0.00002 s. Seeking: 0 drops after it.
+- GPU clock: the Adreno governor sees the filter's short bursts as a light load and at random held a clock about 1.8x too
+  low, so the same video either played perfectly or dropped 300 frames in seconds, on a cool phone. `boost_clock()` jumps
+  to the top clock once per source frame and hands control straight back (64 to 39 ms per source frame in
+  `bench_pipeline`, 11 late frames to 0). Holding the boost instead is not safe: it is device-wide and survives a crash.
+- Sustained filter speed with the boost, software decode: medium 48 fps 1.28x real time, high 48 fps 0.88x, medium 60 fps 0.78x.
 - Real film, every second frame dropped and rebuilt (134 frames, luma): 30.60 dB at high and 29.93 dB at medium quality,
   against 27.58 dB before the 2026-12-24 selection/overlap change, 26.48 dB for a blend and 32.18 dB for RIFE 4.6.
   `tools/frc-eval/film_eval.py` repeats this check.

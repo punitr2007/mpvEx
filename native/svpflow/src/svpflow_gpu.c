@@ -6,9 +6,12 @@
  * Vulkan is loaded with dlopen so that a missing or broken driver makes svp_gpu_create() return NULL.
  */
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -58,6 +61,7 @@ typedef struct {
 } Pipe;
 
 struct SvpGpu {
+    int kgsl;                                /* Adreno kernel device for boost_clock(), -1 if unavailable */
     void *lib;
     PFN_vkGetInstanceProcAddr gipa;
     PFN_vkCreateInstance CreateInstance;     /* global command: fetched with a NULL instance */
@@ -268,6 +272,8 @@ void svp_gpu_destroy(SvpGpu *g)
         g->DestroyInstance(g->instance, NULL);
     /* The Vulkan loader is deliberately never dlclose()d: unloading a GPU driver while the process
      * lives is unsafe, and the loader keeps global state that a later svp_gpu_create() reuses. */
+    if (g->kgsl >= 0)
+        close(g->kgsl);
     free(g);
 }
 
@@ -317,6 +323,23 @@ static int build_pipelines(SvpGpu *g)
     return g->CreateFence(g->dev, &fi, NULL, &g->fence) == VK_SUCCESS ? 0 : -1;
 }
 
+/*
+ * Adreno only: the kernel's clock governor sees our short bursts with idle gaps as a light load and may hold a clock too low
+ * for the deadline. Switching its power control off jumps to the top clock; switching it back on at once lets the governor
+ * lower the clock again gradually. Never leave it off: the setting is device-wide and outlives the process.
+ */
+static void boost_clock(SvpGpu *g)
+{
+    struct { unsigned int type; void *value; size_t size; } prop;       /* struct kgsl_device_getproperty */
+    unsigned int on = 0;
+    if (g->kgsl < 0)
+        return;
+    prop.type = 0xE; prop.value = &on; prop.size = sizeof(on);           /* KGSL_PROP_PWRCTRL */
+    int r = ioctl(g->kgsl, _IOW(0x09, 0x32, prop), &prop);               /* IOCTL_KGSL_SETPROPERTY */
+    on = 1;
+    if ((ioctl(g->kgsl, _IOW(0x09, 0x32, prop), &prop) | r) < 0) { close(g->kgsl); g->kgsl = -1; }
+}
+
 SvpGpu *svp_gpu_create(int device_index, int width, int height, SvpPixFmt fmt)
 {
     SvpGpu *g;
@@ -327,6 +350,7 @@ SvpGpu *svp_gpu_create(int device_index, int width, int height, SvpPixFmt fmt)
     if (!g)
         return NULL;
     g->width = width; g->height = height; g->fmt = fmt;
+    g->kgsl = open("/dev/kgsl-3d0", O_RDWR);             /* absent on anything but Adreno */
     geometry(g);
 
     last_error[0] = 0;
@@ -861,5 +885,6 @@ int svp_gpu_submit_interval(SvpGpu *g, int prev_slot, int cur_slot, int quality,
     if (record_clean(g, &rc) < 0) return -1;
     for (int i = 0; i < n; i++)
         if (record_synth(g, &rc, prev_slot, cur_slot, out_slots[i], t[i], mask_static) < 0) return -1;
+    boost_clock(g);
     return rec_submit_nowait(&rc);
 }
