@@ -72,6 +72,14 @@ float linC(vec2 p, int c)
     return mix(mix(sampleC(i.x, i.y, c), sampleC(i.x + 1, i.y, c), f.x), mix(sampleC(i.x, i.y + 1, c), sampleC(i.x + 1, i.y + 1, c), f.x), f.y);
 }
 
+ivec4 selAt(ivec2 g) { return sel.s[clamp(g.y, 0, pc.gh - 1) * pc.gw + clamp(g.x, 0, pc.gw - 1)]; }
+
+float warp(vec2 p, vec2 vd, int c, bool sharp)
+{
+    vec2 a = p - pc.t * vd, b = p + (1.0 - pc.t) * vd;
+    return sharp ? mix(cubicP(a, c), cubicC(b, c), pc.t) : mix(linP(a, c), linC(b, c), pc.t);
+}
+
 void main()
 {
     int es = pc.chan * pc.bps, ppw = 4 / es;
@@ -79,23 +87,27 @@ void main()
     if (y >= pc.ph || wx * 4 >= pc.ppitch)
         return;
     uint packed = 0u;
+    float gs = pc.plane == 0 ? 4.0 : 2.0, vs = pc.plane == 0 ? 0.25 : 0.125;       // 4x4 luma groups
     for (int i = 0; i < ppw; i++) {
         int x = (wx * 4) / es + i;
         if (x >= pc.pw)
             break;
-        ivec2 gi = pc.plane == 0 ? ivec2(x >> 2, y >> 2) : ivec2(x >> 1, y >> 1);     // 4x4 luma groups
-        ivec4 S = sel.s[clamp(gi.y, 0, pc.gh - 1) * pc.gw + clamp(gi.x, 0, pc.gw - 1)];
-        vec2 vd = vec2(S.xy) * (pc.plane == 0 ? 0.25 : 0.125);
+        vec2 p = vec2(x, y), q = (p + 0.5) / gs - 0.5;
+        ivec2 g = ivec2(floor(q)); vec2 f = q - vec2(g);
+        ivec4 own = selAt(ivec2(p / gs));
+        ivec2 v00 = selAt(g).xy, v10 = selAt(g + ivec2(1, 0)).xy, v01 = selAt(g + ivec2(0, 1)).xy, v11 = selAt(g + ivec2(1, 1)).xy;
+        bool uniformV = v00 == v10 && v00 == v01 && v00 == v11;
         for (int c = 0; c < pc.chan; c++) {
             float v;
-            if (S.z != 0)
-                v = pc.t < 0.5 ? sampleP(x, y, c) : sampleC(x, y, c);       // occluded or static: the nearer source frame
-            else
-                v = pc.plane == 0
-                  ? mix(cubicP(vec2(x, y) - pc.t * vd, c), cubicC(vec2(x, y) + (1.0 - pc.t) * vd, c), pc.t)
-                  : mix(linP(vec2(x, y) - pc.t * vd, c), linC(vec2(x, y) + (1.0 - pc.t) * vd, c), pc.t);
-            uint q = uint(clamp(int(floor(v + 0.5)), 0, pc.maxv));
-            packed |= q << uint((i * es + c * pc.bps) * 8);
+            if (own.z == 2)
+                v = pc.t < 0.5 ? sampleP(x, y, c) : sampleC(x, y, c);       // static overlay: untouched source
+            else if (uniformV)
+                v = warp(p, vec2(v00) * vs, c, pc.plane == 0);
+            else                                                            // neighbours disagree: overlapped blend hides the seam
+                v = mix(mix(warp(p, vec2(v00) * vs, c, false), warp(p, vec2(v10) * vs, c, false), f.x),
+                        mix(warp(p, vec2(v01) * vs, c, false), warp(p, vec2(v11) * vs, c, false), f.x), f.y);
+            uint u = uint(clamp(int(floor(v + 0.5)), 0, pc.maxv));
+            packed |= u << uint((i * es + c * pc.bps) * 8);
         }
     }
     outB.d[uint(pc.poff + y * pc.ppitch + wx * 4) >> 2] = packed;

@@ -25,7 +25,8 @@ MediaCodec (copy-back, NV12/P010) -> vf=lavfi=[svpflow=fps=N/D:quality=Q] -> gpu
 
 | Source | Output | Why |
 |---|---|---|
-| up to 26 fps (23.976, 24, 25) | x2.5: 59.94, 60, 62.5 | exact 5:2 cadence, 12 of every 60 output frames are untouched source frames |
+| up to 26 fps, a display mode is a whole multiple of x2 (144 Hz for 24) | x2: 47.95, 48 | every second frame is an untouched source frame, three refreshes per frame at 144 Hz, half the synthesis work |
+| up to 26 fps, no such mode (60/90/120 Hz panels) | x2.5: 59.94, 60, 62.5 | exact 5:2 cadence, one of every five output frames is an untouched source frame |
 | 26 to 31 fps | x2: 59.94 / 60 | |
 | faster than 31 fps | filter not added | |
 | film rate and "match display" on a panel whose mode divides x3 | x3: 71.93 (144 Hz) | one output frame per refresh |
@@ -41,7 +42,7 @@ filter removes itself and playback continues unconverted.
 - Vulkan 1.1 with a compute queue; `hwdec=mediacodec-copy` (frames must be in system memory).
 - 1080p is the quality target. 10-bit input is analysed in 8 bit and synthesized at full depth. No 4K/HDR tuning yet.
 - Hard-coded (burned-in) subtitles are part of the picture and can smear when they move over a moving background.
-  Static overlays are protected.
+  Static overlays are only locked with `mask_static=1` (off by default: no measurable gain on real logos).
 - A brightness change of more than a few percent in one frame step is treated as a scene cut (nearest frame is shown).
 
 ## Measured
@@ -56,6 +57,11 @@ Reference device: Snapdragon 8s Gen 3 (Adreno 735). Details in `native/svpflow/B
 - On-device playback (iQOO Neo 10R, 1080p 23.976 fps MPEG-TS, asynchronous filter): steady 59.94 fps, 12 dropped
   frames during the first minute (startup) and 13 after 4 minutes, A-V offset +0.00001 s, 65.8 °C. The earlier
   synchronous filter dropped 157 frames in 10 s and was replaced.
+- Real film, every second frame dropped and rebuilt (134 frames, luma): 30.65 dB at high and 29.95 dB at medium quality,
+  against 27.58 dB before the 2026-12-24 selection/overlap change, 26.48 dB for a blend and 32.18 dB for RIFE 4.6.
+  `tools/frc-eval/film_eval.py` repeats this check.
+- Same phone, software decode plus filter, 1080p24: medium at 48 fps 1.4x real time, high at 48 fps 0.94x, medium at
+  60 fps 0.63x. The playback figures above predate this change; on-device playback at 48 fps is not recorded yet.
 - Offline rendering (see below): desktop RTX 3050 about 1.9x real time; Xiaomi Mi A2 (Adreno 512) 0.0715x real time.
 
 ## Build and test

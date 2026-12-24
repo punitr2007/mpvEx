@@ -1,17 +1,16 @@
 #version 450
 // Per 4x4 luma group: choose the motion vector for the frame at time t.
 // Candidates: forward vector, negated backward vector, zero. The best is the one under which the two warped source
-// samples agree. A group where none agrees is marked occluded; still blocks are marked static.
+// samples agree. With maskStatic, unchanged groups are marked static.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, set = 0, binding = 0) readonly  buffer PB { uint d[]; } prevB;
 layout(std430, set = 0, binding = 1) readonly  buffer CB { uint d[]; } curB;
 layout(std430, set = 0, binding = 2) readonly  buffer PR { ivec4 p[]; } params;   // per block: [fx,fy,bx,by], [conf_f bits, conf_b bits, still, 0]
-layout(std430, set = 0, binding = 3) writeonly buffer SL { ivec4 s[]; } sel;      // per 4x4 group: [vx, vy, flag, 0]; flag 0 warp, 1 occluded, 2 static
+layout(std430, set = 0, binding = 3) writeonly buffer SL { ivec4 s[]; } sel;      // per 4x4 group: [vx, vy, flag, 0]; flag 0 warp, 2 static
 layout(push_constant) uniform P {
     int w, h, gw, gh, bw, bh;
     float t;
     int maskStatic;
-    float occ;
     int poff, ppitch, bps, shift;
 } pc;
 
@@ -49,18 +48,30 @@ int blockOf(vec2 p)
     return b.y * pc.bw + b.x;
 }
 
-// summed |prev(p - t v) - cur(p + (1-t) v)| over the four central pixels of the 4x4 group
-float err(ivec2 g, ivec2 vq)
+// Mean |prev(p - t v) - cur(p + (1-t) v)| over a 12x12 window around the 4x4 group. The window is wider than the group on
+// purpose: judged on its own few pixels, each group picks a different vector on textured film and edges tear.
+float err(vec2 P, ivec2 vq)
 {
     vec2 v = vec2(vq) * 0.25;
     float e = 0.0;
-    for (int j = 0; j < 2; j++)
-        for (int i = 0; i < 2; i++) {
-            vec2 p = vec2(g * 4 + ivec2(i + 1, j + 1));
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {
+            vec2 p = P + vec2(ivec2(i, j) * 3) - 4.5;
             e += abs(bilinPrev(p - pc.t * v) - bilinCur(p + (1.0 - pc.t) * v));
         }
-    return e;
+    return e * (1.0 / 16.0);
 }
+
+bool unchanged(ivec2 g)
+{
+    float z = 0.0;
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++)
+            z += abs(lumaPrev(g.x * 4 + i, g.y * 4 + j) - lumaCur(g.x * 4 + i, g.y * 4 + j));
+    return z < 32.0;                                                        // mean difference below 2
+}
+
+const ivec2 NB[5] = ivec2[5](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
 
 void main()
 {
@@ -70,32 +81,30 @@ void main()
     vec2 P = vec2(g * 4) + vec2(1.5);
     int blk = blockOf(P);
 
-    ivec4 stillRow = params.p[blk * 2 + 1];
-    if (pc.maskStatic != 0 && stillRow.z != 0) {
+    // Opt-in overlay protection: a still block or an unchanged group is locked, which also keeps it out of the overlapped blend.
+    if (pc.maskStatic != 0 && (params.p[blk * 2 + 1].z != 0 || unchanged(g))) {
         sel.s[g.y * pc.gw + g.x] = ivec4(0, 0, 2, 0);
         return;
     }
 
+    // Zero, then the forward and backward vectors that land here from this block and its four neighbours.
     ivec2 best = ivec2(0);
-    float bestE = err(g, best);
-
-    ivec2 v1 = params.p[blockOf(P) * 2].xy;
-    int bA = blockOf(P - pc.t * vec2(v1) * 0.25);
-    ivec2 A = params.p[bA * 2].xy;
-        if (intBitsToFloat(params.p[bA * 2 + 1].x) >= 0.2) {
-        float e = err(g, A);
-        if (e < bestE) { bestE = e; best = A; }
+    float bestE = err(P, best);
+    ivec2 v1 = params.p[blk * 2].xy, u1 = params.p[blk * 2].zw;
+    vec2 PA = P - pc.t * vec2(v1) * 0.25, PB = P - (1.0 - pc.t) * vec2(u1) * 0.25;
+    ivec2 last = best;
+    for (int k = 0; k < 10; k++) {
+        bool fwd = k < 5;
+        vec2 o = vec2(NB[fwd ? k : k - 5] * 8);
+        int b = blockOf((fwd ? PA : PB) + o);
+        ivec2 c = fwd ? params.p[b * 2].xy : -params.p[b * 2].zw;
+        if (c == best || c == last)
+            continue;
+        last = c;
+        float e = err(P, c);
+        if (e < bestE) { bestE = e; best = c; }
     }
-
-    ivec2 u1 = params.p[blockOf(P) * 2].zw;
-    int bB = blockOf(P + (1.0 - pc.t) * (-vec2(u1) * 0.25));
-    ivec2 B = -params.p[bB * 2].zw;
-    if (intBitsToFloat(params.p[bB * 2 + 1].y) >= 0.2) {
-        float e = err(g, B);
-        float need = bestE;
-        if (e < need) { bestE = e; best = B; }
-    }
-
-    int flag = (bestE * 0.25 > pc.occ) ? 1 : 0;
-    sel.s[g.y * pc.gw + g.x] = ivec4(best, flag, 0);
+    // Logos and burned-in text: the group itself has not changed, and no moving vector explains its surroundings well.
+    // (A thin object crossing a flat area also leaves the group unchanged, but there the moving vector fits.)
+    sel.s[g.y * pc.gw + g.x] = ivec4(best, 0, 0);
 }

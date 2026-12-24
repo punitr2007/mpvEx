@@ -2,17 +2,18 @@
 # Chunked RIFE frame interpolation on an Android phone (adb shell or Termux), with a progress
 # notification, a status file and resume.
 #
-#   sh rife-phone.sh <input> <output.mkv> [out_fps=60] [model=rife-v4.26]
+#   sh rife-phone.sh <input> <output.mkv> [out_fps=48] [model=rife-v4.6]
 #   env: CHUNK=120 (source frames per chunk)  BR=8M  SRC_FPS=24000/1001 (override detection)
-#        UHD=1 (flow at half resolution; needed on 4 GB phones)  KEEP_PARTS=1
+#        UHD=1 (flow at half resolution)  JOBS=1:1:1 (less memory)  KEEP_PARTS=1
+# Needs a GPU with fp16 storage (Adreno 7xx: yes, Adreno 5xx: no); see RIFE-ON-PHONE.md.
 #
 # Layout next to this script: rffmpeg (build-android-ffmpeg.sh), rife/rife-ncnn-vulkan, rife/models/<model>.
 # Each chunk takes CHUNK+1 source frames (one overlap frame) and RIFE_SCALE = src/out fps, so frames
 # between chunks are interpolated too. Temporary PNGs exist for one chunk at a time only.
 # Start detached:  nohup sh rife-phone.sh in.mp4 out.mkv > rife.log 2>&1 &
-IN="$1"; OUT="$2"; OUTFPS="${3:-60}"; MODEL="${4:-rife-v4.26}"
+IN="$1"; OUT="$2"; OUTFPS="${3:-48}"; MODEL="${4:-rife-v4.6}"
 [ -n "$IN" ] && [ -n "$OUT" ] || { echo "usage: rife-phone.sh <input> <output.mkv> [out_fps] [model]"; exit 1; }
-N="${CHUNK:-120}"; BR="${BR:-8M}"; UHD="${UHD:-1}"
+N="${CHUNK:-120}"; BR="${BR:-8M}"; UHD="${UHD:-0}"
 DIR=$(cd "$(dirname "$0")" && pwd); FF="$DIR/rffmpeg"; RIFE="$DIR/rife/rife-ncnn-vulkan"; MODELS="$DIR/rife/models"
 PARTS="$OUT.parts"; STATUS="$OUT.status"; TAG=rife
 mkdir -p "$PARTS"
@@ -52,7 +53,7 @@ while [ $k -lt $K ]; do
     F=$(ls "$P.in" | wc -l)
     if [ $k -lt $((K - 1)) ]; then M=$(calc "printf \"%d\", $N * $RATIO + 0.5")
     else M=$(calc "printf \"%d\", ($F - 1) * $RATIO + 1"); fi
-    RIFE_SCALE=$SCALE RIFE_NO_FP16=1 "$RIFE" -i "$P.in" -o "$P.out" -n "$M" -m "$MODELS/$MODEL" $UFLAG -j 1:1:1 \
+    RIFE_SCALE=$SCALE "$RIFE" -i "$P.in" -o "$P.out" -n "$M" -m "$MODELS/$MODEL" $UFLAG -j "${JOBS:-1:2:2}" \
         > "$P.rife.log" 2>&1 || { notify "RIFE render" "FAILED in RIFE, chunk $k (see $P.rife.log)"; exit 1; }
     "$FF" -v error -nostdin -y -framerate "$OUTFPS" -i "$P.out/%08d.png" -vf format=nv12 \
         -c:v hevc_mediacodec -pix_fmt nv12 -g 120 -b:v "$BR" "$P.mkv" || { notify "RIFE render" "FAILED encoding chunk $k"; exit 1; }

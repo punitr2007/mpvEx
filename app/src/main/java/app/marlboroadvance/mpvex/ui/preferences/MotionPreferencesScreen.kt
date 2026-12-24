@@ -270,7 +270,7 @@ object MotionPreferencesScreen : Screen {
                     summary = {
                       Text(
                         "Film rates play at 3x when the screen can show them evenly (23.976 fps becomes 71.93 on a 144 Hz panel). " +
-                          "Off: 2.5x (59.94 fps).",
+                          "Off: 2x (47.95 fps) when it divides the refresh rate, otherwise 2.5x (59.94 fps). 2x shows the fewest artifacts.",
                         color = MaterialTheme.colorScheme.outline,
                       )
                     },

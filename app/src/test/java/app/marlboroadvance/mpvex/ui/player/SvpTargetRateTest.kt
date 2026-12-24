@@ -7,8 +7,14 @@ import org.junit.Test
 class SvpTargetRateTest {
   private val panel = listOf(60f, 90f, 120f, 144f)
 
-  @Test fun film_rate_gets_an_exact_5_to_2_cadence() = assertEquals(60000 to 1001, SvpTargetRate.choose(24000, 1001, panel, false))
-  @Test fun twenty_four_gets_sixty() = assertEquals(60 to 1, SvpTargetRate.choose(24, 1, panel, false))
+  @Test fun film_rate_is_doubled_when_the_panel_shows_it_evenly() {
+    assertEquals(48000 to 1001, SvpTargetRate.choose(24000, 1001, panel, false))
+    assertEquals(48 to 1, SvpTargetRate.choose(24, 1, panel, false))
+  }
+  @Test fun film_rate_gets_5_to_2_when_no_mode_divides_the_double() {
+    assertEquals(60000 to 1001, SvpTargetRate.choose(24000, 1001, listOf(60f, 90f, 120f), false))
+    assertEquals(60 to 1, SvpTargetRate.choose(24, 1, listOf(60f), false))
+  }
   @Test fun pal_film_rate_keeps_its_ratio() = assertEquals(125 to 2, SvpTargetRate.choose(25, 1, panel, false))
   @Test fun ntsc_thirty_is_doubled() = assertEquals(60000 to 1001, SvpTargetRate.choose(30000, 1001, panel, false))
   @Test fun thirty_is_doubled() = assertEquals(60 to 1, SvpTargetRate.choose(30, 1, panel, false))
